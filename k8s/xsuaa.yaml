@@ -1,0 +1,44 @@
+# XSUAA service instance + binding for Kyma (BTP service operator).
+# Equivalent to clicking through the Kyma Dashboard in DEPLOY.md step 1a.
+# Apply:  kubectl apply -f k8s/xsuaa.yaml
+apiVersion: services.cloud.sap.com/v1
+kind: ServiceInstance
+metadata:
+  name: sap-cra-xsuaa
+  namespace: sap-cra
+spec:
+  serviceOfferingName: xsuaa
+  servicePlanName: application
+  parameters:
+    xsappname: sap-cra
+    tenant-mode: dedicated
+    description: "SAP Code Reviewer — Automated review for S/4HANA Public Cloud projects"
+    scopes:
+      - name: "$XSAPPNAME.Reviewer"
+        description: "Permission to submit SAP projects for review"
+    attributes: []
+    role-templates:
+      - name: Reviewer
+        description: "Reviewers can upload SAP projects and run code reviews"
+        scope-references:
+          - "$XSAPPNAME.Reviewer"
+        attribute-references: []
+    role-collections:
+      - name: SAPCodeReviewer_Reviewer
+        description: "End-users of SAP Code Reviewer"
+        role-template-references:
+          - "$XSAPPNAME.Reviewer"
+    oauth2-configuration:
+      redirect-uris:
+        - "https://**"
+      credential-types:
+        - binding-secret
+---
+apiVersion: services.cloud.sap.com/v1
+kind: ServiceBinding
+metadata:
+  name: sap-cra-xsuaa-binding
+  namespace: sap-cra
+spec:
+  serviceInstanceName: sap-cra-xsuaa
+  secretName: sap-cra-xsuaa-binding

@@ -1,0 +1,69 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sap-cra
+  namespace: sap-cra
+  labels: { app: sap-cra }
+spec:
+  # Single replica because the PVC is ReadWriteOnce (one node can mount it).
+  # If you later need HA, move uploads/reports to SAP Object Store and bump this.
+  replicas: 1
+  strategy:
+    type: Recreate   # avoid two pods racing for the PVC during rollout
+  selector:
+    matchLabels: { app: sap-cra }
+  template:
+    metadata:
+      labels: { app: sap-cra }
+    spec:
+      securityContext:
+        fsGroup: 1000       # node user inside the image
+      imagePullSecrets:
+        - name: ghcr-pull
+      containers:
+        - name: server
+          image: ghcr.io/chaitanyacgk55/sap-cra:v1   # bump tag on every release
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5757
+              name: http
+          envFrom:
+            # All AI Core + XSUAA creds come from one Secret. See DEPLOY.md for
+            # the kubectl create secret command.
+            - secretRef:
+                name: sap-cra-secrets
+          env:
+            - name: PORT
+              value: "5757"
+            - name: NODE_ENV
+              value: "production"
+          volumeMounts:
+            - name: data
+              mountPath: /app/uploads
+              subPath: uploads
+            - name: data
+              mountPath: /app/reports
+              subPath: reports
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1500m"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet: { path: /api/health, port: 5757 }
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /api/health, port: 5757 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: sap-cra-data

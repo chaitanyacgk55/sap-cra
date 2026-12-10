@@ -9,6 +9,7 @@
     "start": "node scripts/server.js"
   },
   "dependencies": {
+    "dotenv": "^18.0.10",
     "exceljs": "^4.4.0",
     "pdfkit": "^0.15.2"
   }

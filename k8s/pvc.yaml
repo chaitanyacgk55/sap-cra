@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sap-cra-data
+  namespace: sap-cra
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+  # Leave storageClassName unset → uses the cluster default (gp3 on AWS Kyma,
+  # etc.). Override only if your cluster has multiple classes and you need a
+  # specific one.

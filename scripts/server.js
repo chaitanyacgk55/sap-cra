@@ -1,53 +1,31 @@
 // Local HTTP server for the SAP Code Reviewer UI.
 // Serves editer.html and exposes:
-//   POST /api/review   { project }  -> runs `claude -p "/sap-code-reviewer <project>"` then generates Excel
+//   POST /api/review   { project }  -> calls SAP AI Core (Gen AI Hub) to review
+//                                      the uploaded source, then generates Excel/PDF
 //   GET  /api/status?project=...    -> checks whether a findings JSON / xlsx exists
 //   GET  /reports/<file>            -> downloads generated report files
 //
 // Run:  node scripts/server.js   (or npm run serve)
+//
+// ──────────────────────────────────────────────────────────────────────────
+//  REFACTOR NOTE: this file previously spawned the Claude Code CLI
+//  (@anthropic-ai/claude-code) as a child process for both the code
+//  review AND the Functional Design analysis. Both calls now go through
+//  SAP Generative AI Hub via aicore-client.js — no more subprocess, no
+//  more --dangerously-skip-permissions, no more polling for a JSON file
+//  on disk. Agent instructions still live in .claude/agents/*.md; we
+//  just read them and pass them as the `system` prompt.
+// ──────────────────────────────────────────────────────────────────────────
 
+require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
+const { invokeClaude } = require('./aicore-client');
 const http = require('http');
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn, spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 const { URL } = require('url');
 
-// Ensure this workspace is marked "trusted" in the user-level ~/.claude.json
-// so the claude CLI honors our .claude/settings.json allow-list AND the
-// --dangerously-skip-permissions flag when run headlessly from this server.
-// Without this, claude prints:
-//   "Ignoring N permissions.allow entries from .claude/settings.json: this
-//    workspace has not been trusted."
-// and the agent then asks for interactive approval to write the findings
-// JSON, which never comes in -p mode → the review fails with exit 0 and no
-// output file. Patching trust up-front is idempotent and safe.
-function ensureWorkspaceTrust(workspaceDir) {
-  try {
-    const cfgPath = path.join(os.homedir(), '.claude.json');
-    let cfg = {};
-    if (fs.existsSync(cfgPath)) {
-      try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) || {}; }
-      catch (e) {
-        console.warn(`[trust] WARNING: could not parse ${cfgPath} (${e.message}); leaving it untouched.`);
-        return false;
-      }
-    }
-    if (!cfg.projects || typeof cfg.projects !== 'object') cfg.projects = {};
-    // The CLI keys projects by forward-slash path on Windows.
-    const key = workspaceDir.replace(/\\/g, '/');
-    const existing = cfg.projects[key] || {};
-    if (existing.hasTrustDialogAccepted === true) return true;
-    cfg.projects[key] = { ...existing, hasTrustDialogAccepted: true };
-    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
-    console.log(`[trust] marked workspace trusted in ${cfgPath}  (projects["${key}"].hasTrustDialogAccepted = true)`);
-    return true;
-  } catch (e) {
-    console.warn(`[trust] WARNING: could not update ~/.claude.json: ${e.message}`);
-    return false;
-  }
-}
 let ExcelJS = null;
 try { ExcelJS = require('exceljs'); } catch { /* only needed when a client uploads .xlsx suggestions */ }
 
@@ -59,13 +37,9 @@ const CLIENT_SUGGESTIONS_DIR = '.client-suggestions';
 const FUNCTIONAL_DESIGN_DIR = '.functional-design';
 
 // Minimal .docx text extractor using Node's built-in zlib. A .docx is a
-// ZIP whose main payload is word/document.xml. We locate the ZIP's
-// End-of-Central-Directory (EOCD) record, walk the central-directory
-// entries, inflate the deflate stream for document.xml, strip XML tags
-// and newline/paragraph markers, and return plain text.
+// ZIP whose main payload is word/document.xml.
 const zlib = require('zlib');
 function extractDocxText(buf) {
-  // Locate EOCD by scanning backwards from the end (max comment = 65 535).
   const EOCD_SIG = 0x06054b50;
   const CDFH_SIG = 0x02014b50;
   const LFH_SIG  = 0x04034b50;
@@ -106,13 +80,11 @@ function extractDocxText(buf) {
     ? payload
     : zlib.inflateRawSync(payload);
   const xml = xmlBuf.toString('utf8');
-  // Preserve paragraph / line breaks before stripping tags.
   const normalized = xml
     .replace(/<w:p[\s>][^>]*>/g, '\n')
     .replace(/<w:br\s*\/?>/g, '\n')
     .replace(/<w:tab\s*\/?>/g, '\t')
     .replace(/<[^>]+>/g, '');
-  // Decode a few XML entities.
   return normalized
     .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
@@ -121,11 +93,7 @@ function extractDocxText(buf) {
     .trim();
 }
 
-// Best-effort .doc (legacy OLE2 binary) text extraction. The OLE2 format
-// is non-trivial; this just salvages the printable ASCII/UTF-16LE runs,
-// which is usually enough to identify functional-design keywords.
 function extractDocText(buf) {
-  // Try UTF-16LE first (Word stores body text as UCS2 in most .doc files).
   const u16 = [];
   for (let i = 0; i + 1 < buf.length; i += 2) {
     const code = buf.readUInt16LE(i);
@@ -137,17 +105,10 @@ function extractDocText(buf) {
   }
   const text = u16.join('').replace(/\n{3,}/g, '\n\n').trim();
   if (text.length > 200) return text;
-  // Fallback: ASCII-only scrape.
   return buf.toString('latin1').replace(/[^\x09\x0A\x0D\x20-\x7E]+/g, ' ').trim();
 }
 
 // ─── FD approach-analysis — VERBATIM port of the Accenture artifact ───────────
-// These six constants are copied byte-for-byte from
-// S4PublicCloud_RCEFW_Builder.jsx so a dedicated claude -p call issued with
-// FD_ANALYSIS_PROMPT_TEMPLATE lands on the same `recommended` value the
-// artifact produces for the same FD. The FD analysis runs as its OWN
-// claude invocation (parallel to the code review) so the code's detected
-// technology cannot bias the extensibility decision.
 const FD_ART_TAXONOMY = `S/4HANA PUBLIC CLOUD EXTENSIBILITY MODEL — there are exactly THREE extensibility types. Classify every requirement precisely into one (or a justified combination):
 1. KEY USER EXTENSIBILITY (in-app, low-code / no-code via web-based Key User tools — no ABAP): custom fields, custom CDS views (Key User), custom business objects, custom logic through PRE-DELIVERED BAdIs / enhancement spots, UI adaptation (Adapt UI), flexible workflow, custom forms & email templates, situation handling, custom analytical queries.
 2. DEVELOPER EXTENSIBILITY (in-app, pro-code — ABAP Cloud / RAP in the embedded S/4HANA Cloud ABAP Environment "Embedded Steampunk", via ADT/Eclipse): RAP behavior definitions & business objects on released CDS, released APIs and released extension points only. No classic ABAP, no BAPIs, no custom BAdI creation.
@@ -191,9 +152,6 @@ const FD_ART_UI_TRADEOFF = `UI EFFORT vs COST TRADE-OFF (weigh this in EVERY UI-
 - Freestyle SAPUI5 / apps on SAP BTP (Side-by-Side): far more flexible and usually faster to build for dynamic/interactive UX and custom controls, BUT carries a real COMMERCIAL COST — BTP runtime (Cloud Foundry / Kyma), service plans, HTML5 app hosting / SAP Build Work Zone, plus any SAP AI Units — and its own lifecycle / DevOps overhead. Often the pragmatic fit for (c).
 - DECISION RULE: balance (1) UI complexity & feasibility and the RAP build effort it implies against (2) the BTP commercial cost. If FE-on-RAP fits with reasonable effort, prefer it and note the zero incremental runtime cost. If the UI is dynamic/complex enough that RAP effort becomes disproportionate or infeasible, recommend Developer + BTP and STATE the trade-off explicitly: BTP cost is accepted to gain feasibility / better UX / lower build effort. Always make the cost-vs-effort reasoning visible in the recommendation.`;
 
-// Verbatim port of getAnalysisPrompt(fd) from the artifact's .jsx. The
-// JSON skeleton at the bottom is kept identical so Claude follows the same
-// structured deliberation and `recommended` matches the artifact's output.
 function buildFdAnalysisPrompt(fdText) {
   return `You are an SAP S/4HANA Public Cloud Solution Architect. Analyze the provided Functional Design and evaluate exactly 6 approaches.
 
@@ -244,8 +202,7 @@ RESPOND WITH ONLY VALID JSON — a single complete object, no markdown, no backt
 }`;
 }
 
-// Extract the first balanced top-level JSON object from arbitrary text —
-// brace-aware, string-aware, same algorithm the artifact uses.
+// Extract the first balanced top-level JSON object from arbitrary text.
 function extractJsonObject(text) {
   const start = text.indexOf('{');
   if (start < 0) return null;
@@ -265,47 +222,47 @@ function extractJsonObject(text) {
   return null;
 }
 
-// Run a SEPARATE claude -p invocation whose entire context is the FD plus
-// the artifact's prompt — no code review context, no file I/O, no agent
-// personas. Returns the parsed JSON ({ approaches, recommended, ... }) or
-// null on failure. Isolation from the code-review call is the whole point:
-// it stops detected technologies in the code from biasing the extensibility
-// recommendation.
+// ──────────────────────────────────────────────────────────────────────────
+// FD analysis — refactored to use AI Core instead of spawning claude CLI.
+// This remains ISOLATED from the code review: a dedicated LLM call whose
+// only input is the Functional Design text + the artifact's architectural
+// prompt. The detected code technologies cannot bias it.
+// ──────────────────────────────────────────────────────────────────────────
 async function runFdAnalysis(fdText, project) {
-  if (!CLAUDE_BIN || !fdText || !fdText.trim()) return null;
-  const prompt = buildFdAnalysisPrompt(fdText) +
-    `\n\nOUTPUT ONLY the JSON object described above. No prose, no backticks, no explanation. ` +
-    `Your entire reply must be a single valid JSON object starting with "{" and ending with "}".\n`;
+  if (!fdText || !fdText.trim()) return null;
 
-  const promptFile = path.join(ROOT, 'reports', `.fd-prompt-${project}.txt`);
-  try { fs.writeFileSync(promptFile, prompt, 'utf8'); }
-  catch (e) { console.warn(`[fd-analysis] could not write prompt file: ${e.message}`); return null; }
+  const prompt = buildFdAnalysisPrompt(fdText);
+  console.log(`[fd-analysis] calling AI Core for project="${project}" (isolated from code review)`);
 
-  const isWin = process.platform === 'win32';
-  const winCmd = `type "${promptFile}" | "${CLAUDE_BIN}" -p --permission-mode bypassPermissions --dangerously-skip-permissions --output-format text`;
-  const nixCmd = `cat "${promptFile}" | "${CLAUDE_BIN}" -p --permission-mode bypassPermissions --dangerously-skip-permissions --output-format text`;
-  console.log(`[fd-analysis] launching dedicated claude for project="${project}" (isolated from code review)`);
-  const out = await runProcess(isWin ? winCmd : nixCmd, [], { timeoutMs: 5 * 60 * 1000, shell: true });
-  try { fs.unlinkSync(promptFile); } catch {}
-
-  if (!out || !out.stdout) {
-    console.warn(`[fd-analysis] empty stdout (exit=${out && out.code}, timedOut=${out && out.timedOut})`);
+  let responseText;
+  try {
+    responseText = await invokeClaude({
+      system: 'You are an SAP S/4HANA Public Cloud Solution Architect. Respond with valid JSON only — a single complete object, no markdown, no backticks, no preamble.',
+      userMessage: prompt,
+      maxTokens: 8000,
+    });
+  } catch (err) {
+    console.warn(`[fd-analysis] AI Core call failed: ${err.message}`);
     return null;
   }
-  const stripped = out.stdout.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
+
+  const stripped = responseText.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
   const jsonText = extractJsonObject(stripped);
   if (!jsonText) {
-    console.warn(`[fd-analysis] could not locate a JSON object in claude output`);
+    console.warn(`[fd-analysis] could not locate a JSON object in response`);
     return null;
   }
+
   let parsed;
   try { parsed = JSON.parse(jsonText); }
   catch (_e1) {
-    try { parsed = JSON.parse(jsonText.replace(/,\s*([}\]])/g, '$1')); } catch (e2) {
+    try { parsed = JSON.parse(jsonText.replace(/,\s*([}\]])/g, '$1')); }
+    catch (e2) {
       console.warn(`[fd-analysis] JSON.parse failed: ${e2.message}`);
       return null;
     }
   }
+
   if (!parsed || typeof parsed.recommended !== 'string' || !parsed.recommended.trim()) {
     console.warn(`[fd-analysis] parsed JSON missing "recommended" field`);
     return null;
@@ -325,7 +282,7 @@ async function loadFunctionalDesign(uploadDir) {
   for (const e of entries) {
     if (!e.isFile()) continue;
     const ext = path.extname(e.name).toLowerCase();
-    if (ext !== '.doc' && ext !== '.docx') continue;    // hard filter
+    if (ext !== '.doc' && ext !== '.docx') continue;
     const full = path.join(dir, e.name);
     try {
       const buf = fs.readFileSync(full);
@@ -339,10 +296,7 @@ async function loadFunctionalDesign(uploadDir) {
   return chunks.join('\n\n');
 }
 
-// Read all files under uploads/<project>/.client-suggestions/ and return
-// one plain-text block the agent can read inline. Only .txt and .xlsx are
-// accepted; everything else is ignored (and should have been blocked at
-// upload time anyway).
+// Read all files under uploads/<project>/.client-suggestions/
 async function loadClientSuggestions(uploadDir) {
   const dir = path.join(uploadDir, CLIENT_SUGGESTIONS_DIR);
   if (!fs.existsSync(dir)) return '';
@@ -389,11 +343,7 @@ async function loadClientSuggestions(uploadDir) {
   return chunks.join('\n\n');
 }
 
-// Content-hash of an upload folder + all agent .md files. Guarantees
-// "same bytes in → same review out" by keying the findings JSON on the
-// exact source tree the agent saw AND the exact instructions it followed.
-// Skips generated / non-source noise so a stray .DS_Store doesn't bust
-// the cache.
+// Content-hash of an upload folder + all agent .md files.
 const HASH_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'gen', 'build', 'out', 'coverage', 'reports', '.vscode', '.idea', '.settings']);
 const HASH_SKIP_FILES = new Set(['.DS_Store', 'Thumbs.db', '.gitignore', '.gitattributes']);
 function hashPath(h, root, rel = '') {
@@ -418,7 +368,6 @@ function hashUploadFolder(dir) {
   const h = crypto.createHash('sha256');
   h.update('SOURCE\0');
   hashPath(h, dir);
-  // Include every agent .md so tuning the reviewer auto-invalidates caches.
   h.update('\0AGENTS\0');
   const agentsDir = path.join(ROOT, '.claude', 'agents');
   if (fs.existsSync(agentsDir)) hashPath(h, agentsDir);
@@ -428,34 +377,69 @@ function hashUploadFolder(dir) {
 const ROOT = path.resolve(__dirname, '..');
 const PORT = process.env.PORT ? Number(process.env.PORT) : 5757;
 
-// Locate the claude executable once. On Windows, npm installs `claude.cmd` in
-// the global bin — we resolve it with `where` so we can spawn it directly
-// without invoking cmd.exe (which corrupts long/multi-line prompts).
-function resolveClaude() {
-  const isWin = process.platform === 'win32';
-  const finder = isWin ? 'where' : 'which';
-  try {
-    const r = spawnSync(finder, ['claude'], { encoding: 'utf8' });
-    if (r.status === 0 && r.stdout) {
-      const lines = r.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      // Prefer .cmd on Windows; otherwise take the first entry.
-      const cmd = isWin ? (lines.find(l => /\.cmd$/i.test(l)) || lines.find(l => /\.exe$/i.test(l)) || lines[0]) : lines[0];
-      if (cmd && fs.existsSync(cmd)) return cmd;
-    }
-  } catch {}
-  return null;
-}
-const CLAUDE_BIN = resolveClaude();
+// ──────────────────────────────────────────────────────────────────────────
+// NEW: source file collector for SDK mode. Claude Code CLI used to walk
+// the filesystem itself; now we collect source bytes server-side and inline
+// them into the user message. Sidecar folders (.client-suggestions,
+// .functional-design) are handled separately above, so skip them here.
+// ──────────────────────────────────────────────────────────────────────────
+const SOURCE_SKIP_DIRS = new Set([
+  ...HASH_SKIP_DIRS,
+  CLIENT_SUGGESTIONS_DIR,
+  FUNCTIONAL_DESIGN_DIR,
+]);
+const SOURCE_SKIP_EXT = /\.(png|jpg|jpeg|gif|ico|svg|pdf|zip|exe|dll|lock|map|woff2?|ttf|otf)$/i;
+const SOURCE_MAX_FILE_BYTES = 500_000;   // per-file cap; avoids one huge generated file blowing the window
 
-// Load the sap-code-reviewer agent body (stripping YAML frontmatter) so we
-// can inline its instructions into the review prompt. This bypasses the
-// need for Claude Code to dispatch to a subagent in -p mode — which is
-// unreliable in headless mode.
+function collectSourceFiles(uploadDir) {
+  const out = [];
+  function walk(dir, rel = '') {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entries) {
+      if (e.isDirectory()) {
+        if (SOURCE_SKIP_DIRS.has(e.name)) continue;
+        walk(path.join(dir, e.name), rel ? rel + '/' + e.name : e.name);
+      } else if (e.isFile()) {
+        if (HASH_SKIP_FILES.has(e.name)) continue;
+        if (SOURCE_SKIP_EXT.test(e.name)) continue;
+        const full = path.join(dir, e.name);
+        const relPath = rel ? rel + '/' + e.name : e.name;
+        try {
+          const buf = fs.readFileSync(full);
+          if (buf.length > SOURCE_MAX_FILE_BYTES) {
+            console.warn(`[review] skipping oversized file ${relPath} (${buf.length} bytes)`);
+            continue;
+          }
+          const content = buf.toString('utf8');
+          // Skip files that look binary after decode (replacement chars ≥ 2%)
+          const replRatio = (content.match(/\uFFFD/g) || []).length / Math.max(content.length, 1);
+          if (replRatio > 0.02) continue;
+          out.push({ relativePath: relPath, content });
+        } catch { /* unreadable */ }
+      }
+    }
+  }
+  walk(uploadDir);
+  return out;
+}
+
+// Load the sap-code-reviewer agent body (stripping YAML frontmatter).
 function loadAgentInstructions() {
   const p = path.join(ROOT, '.claude/agents/sap-code-reviewer.md');
   if (!fs.existsSync(p)) return null;
   const raw = fs.readFileSync(p, 'utf8');
   return raw.replace(/^---[\s\S]*?---\s*/, '').trim();
+}
+
+// Load the findings schema sample so Claude knows the exact JSON shape
+// expected. Previously the CLI could read samples/example-findings.json
+// from disk itself; via SDK we inline it.
+function loadFindingsSchemaSample() {
+  const p = path.join(ROOT, 'samples', 'example-findings.json');
+  if (!fs.existsSync(p)) return null;
+  try { return fs.readFileSync(p, 'utf8'); } catch { return null; }
 }
 
 const MIME = {
@@ -510,14 +494,10 @@ function readBody(req) {
   });
 }
 
+// Still used to invoke export-excel.js / export-pdf.js as child processes.
 function runProcess(cmd, args, opts = {}) {
   const timeoutMs = opts.timeoutMs || 0;
-  // shell defaults to false so argv is passed to CreateProcess directly and
-  // Node handles Windows quoting. Callers can override with { shell: true }.
   const useShell = opts.shell === true;
-  // Node 24 warns (DEP0190) when args is non-empty and shell:true. If the
-  // caller passed [] with shell:true, drop the args entirely — the command
-  // string is expected to be self-contained.
   const spawnArgs = (useShell && Array.isArray(args) && args.length === 0) ? undefined : args;
   return new Promise((resolve) => {
     const child = spawn(cmd, spawnArgs, { cwd: ROOT, shell: useShell, windowsHide: true, ...opts });
@@ -526,26 +506,18 @@ function runProcess(cmd, args, opts = {}) {
     if (child.stderr) child.stderr.on('data', d => { stderr += d.toString(); process.stderr.write(d); });
     child.on('error', err => resolve({ code: -1, stdout, stderr: stderr + '\n' + err.message, timedOut }));
     child.on('close', code => resolve({ code, stdout, stderr, timedOut }));
-
     if (opts.input && child.stdin) {
       try { child.stdin.write(opts.input); child.stdin.end(); } catch {}
     } else if (child.stdin) {
-      // Close stdin so the child doesn't sit waiting for input.
       try { child.stdin.end(); } catch {}
     }
-
     if (timeoutMs > 0) {
-      setTimeout(() => {
-        timedOut = true;
-        try { child.kill('SIGKILL'); } catch {}
-      }, timeoutMs);
+      setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch {} }, timeoutMs);
     }
   });
 }
 
 // PUT /api/upload-suggestions/<project>/<filename>
-// Writes client suggestion files to uploads/<project>/.client-suggestions/.
-// Restricted to .txt / .xlsx only.
 async function handleUploadSuggestions(req, res, url) {
   const parts = url.pathname.replace(/^\/api\/upload-suggestions\//, '').split('/').filter(Boolean);
   if (parts.length < 2) return sendJson(res, 400, { ok: false, error: 'project and filename required' });
@@ -570,8 +542,7 @@ async function handleUploadSuggestions(req, res, url) {
   req.on('error', () => { try { ws.destroy(); } catch {} });
 }
 
-// PUT /api/upload-fd/<project>/<filename> — functional-design document.
-// Restricted to .doc / .docx only.
+// PUT /api/upload-fd/<project>/<filename>
 async function handleUploadFd(req, res, url) {
   const parts = url.pathname.replace(/^\/api\/upload-fd\//, '').split('/').filter(Boolean);
   if (parts.length < 2) return sendJson(res, 400, { ok: false, error: 'project and filename required' });
@@ -606,7 +577,6 @@ async function handleClearFd(req, res, url) {
   sendJson(res, 200, { ok: true });
 }
 
-// DELETE /api/upload-suggestions/<project> — clear all client suggestions.
 async function handleClearSuggestions(req, res, url) {
   const parts = url.pathname.replace(/^\/api\/upload-suggestions\//, '').split('/').filter(Boolean);
   const project = sanitizeProject(decodeURIComponent(parts[0] || ''));
@@ -618,14 +588,12 @@ async function handleClearSuggestions(req, res, url) {
 }
 
 // PUT /api/upload/<project>/<relative/path/to/file>
-// Body is the raw file bytes. No multipart parsing needed.
 async function handleUpload(req, res, url) {
   const parts = url.pathname.replace(/^\/api\/upload\//, '').split('/').filter(Boolean);
   if (parts.length < 2) return sendJson(res, 400, { ok: false, error: 'path required' });
   const project = sanitizeProject(decodeURIComponent(parts[0]));
   if (!project) return sendJson(res, 400, { ok: false, error: 'invalid project name' });
 
-  // Reject path traversal and absolute-drive components on Windows.
   const relParts = parts.slice(1).map(p => decodeURIComponent(p));
   for (const p of relParts) {
     if (!p || p === '.' || p === '..' || p.includes('\\') || /^[A-Za-z]:$/.test(p)) {
@@ -645,13 +613,11 @@ async function handleUpload(req, res, url) {
   const ws = fs.createWriteStream(target);
   req.pipe(ws);
   ws.on('finish', () => sendJson(res, 200, { ok: true, path: `uploads/${project}/${relParts.join('/')}` }));
-  ws.on('error', (e) => { try { res.destroy(); } catch {} });
+  ws.on('error', () => { try { res.destroy(); } catch {} });
   req.on('error', () => { try { ws.destroy(); } catch {} });
 }
 
-// POST /api/reset { project, purgeSiblings? } — empty uploads/<project>/,
-// and when purgeSiblings is true also remove every OTHER folder under uploads/
-// so stale prior runs don't accumulate on disk.
+// POST /api/reset
 async function handleReset(req, res) {
   let body;
   try { body = await readBody(req); } catch { return sendJson(res, 400, { ok: false, error: 'invalid JSON' }); }
@@ -660,10 +626,6 @@ async function handleReset(req, res) {
   const uploadsRoot = path.join(ROOT, 'uploads');
   const dir = path.join(uploadsRoot, project);
   const purged = [];
-  // Sidecar folders uploaded independently of the code (Functional Design,
-  // Client Suggestions). They must NOT be wiped when the code folder is
-  // reset for a fresh code upload — otherwise an FD uploaded in Card 1a is
-  // silently deleted the moment the user drops the project ZIP in Card 2.
   const PRESERVE = [FUNCTIONAL_DESIGN_DIR, CLIENT_SUGGESTIONS_DIR];
   try {
     if (!fs.existsSync(uploadsRoot)) fs.mkdirSync(uploadsRoot, { recursive: true });
@@ -677,7 +639,6 @@ async function handleReset(req, res) {
       }
     }
     if (fs.existsSync(dir)) {
-      // Delete every entry except the preserved sidecars.
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (PRESERVE.includes(entry.name)) continue;
         const full = path.join(dir, entry.name);
@@ -693,6 +654,14 @@ async function handleReset(req, res) {
   }
 }
 
+// ──────────────────────────────────────────────────────────────────────────
+// handleReview — the core refactor.
+// OLD: wrote a prompt file, piped it into `claude -p`, polled for the
+//      findings JSON that the CLI wrote to disk autonomously.
+// NEW: builds a prompt that INLINES the source files (SDK has no file
+//      access), calls invokeClaude, parses the returned JSON, writes the
+//      findings file ourselves. FD analysis still runs in parallel.
+// ──────────────────────────────────────────────────────────────────────────
 async function handleReview(req, res) {
   let body;
   try { body = await readBody(req); }
@@ -701,25 +670,12 @@ async function handleReview(req, res) {
   const project = sanitizeProject(body.project);
   if (!project) return sendJson(res, 400, { ok: false, error: 'project name required' });
 
-  // Optional: comma-separated client-name aliases to mask in the generated
-  // reports. Passed to the export scripts via MASK_CLIENT env var.
   const clientAliases = typeof body.client === 'string' ? body.client.trim() : '';
 
   const uploadDir = path.join(ROOT, 'uploads', project);
   if (!fs.existsSync(uploadDir)) {
     return sendJson(res, 404, { ok: false, error: `uploads/${project}/ not found — save the files first` });
   }
-
-  if (!CLAUDE_BIN) {
-    return sendJson(res, 500, {
-      ok: false,
-      error: 'The `claude` CLI was not found on PATH. Install with: npm install -g @anthropic-ai/claude-code. Then restart this server.',
-    });
-  }
-
-  // Safety-net: re-assert workspace trust on every review in case the user
-  // reset ~/.claude.json between runs. Cheap; idempotent.
-  ensureWorkspaceTrust(ROOT);
 
   const agentBody = loadAgentInstructions();
   if (!agentBody) {
@@ -729,28 +685,13 @@ async function handleReview(req, res) {
     });
   }
 
-  // Load Functional Design (optional). The approach decision is NOT done
-  // inside the code-review prompt any more — it runs as a dedicated,
-  // isolated `claude -p` invocation (runFdAnalysis) in parallel with the
-  // code review, so detected code technologies cannot bias the
-  // recommendation. The result is merged into the findings JSON after
-  // both calls complete.
-  // The reasoning blocks below (TAXONOMY, BTP_SERVICES, AI_FIRST, REFS,
-  // UI_HOSTING, UI_TRADEOFF) are copied VERBATIM from the Accenture
-  // "S4publiccloud rcefw builder" Claude artifact so this agent lands on the
-  // same `recommended` approach id as the artifact when given the same FD.
-  // Scoring, ratings, UI, color coding are intentionally NOT asked for —
-  // we only need the single `recommended` id.
+  const schemaSample = loadFindingsSchemaSample();  // may be null; non-fatal
+
+  // Load Functional Design (optional). FD analysis runs as a dedicated,
+  // isolated AI Core call in parallel with the code review.
   const functionalDesign = await loadFunctionalDesign(uploadDir);
-  // The FD block that previously lived here has been removed. FD analysis
-  // now runs as a dedicated, isolated claude -p invocation (runFdAnalysis)
-  // in parallel with the code review — see the Promise.all below.
-  const _unusedPlaceholder_dropped = `inline FD block dropped — see runFdAnalysis`;
 
-  // (Historical inline FD block removed — replaced by dedicated
-  //  runFdAnalysis call that fires in parallel with the code review.)
-
-  // Load any client-provided suggestions and inline them into the prompt.
+  // Load client-provided suggestions.
   const clientSuggestions = await loadClientSuggestions(uploadDir);
   const suggestionsBlock = clientSuggestions
     ? `\n\n===== CLIENT SUGGESTIONS =====\n` +
@@ -773,41 +714,9 @@ async function handleReview(req, res) {
       `\n===== END CLIENT SUGGESTIONS =====\n`
     : '';
 
-  // Build a self-contained prompt: agent instructions + the specific task.
-  // Running the checks inline (rather than dispatching to a subagent) is far
-  // more reliable in `-p` headless mode.
-  const prompt =
-    `You are running as the sap-code-reviewer for project "${project}".\n` +
-    `Follow these instructions exactly:\n\n` +
-    `----- BEGIN AGENT INSTRUCTIONS -----\n${agentBody}\n----- END AGENT INSTRUCTIONS -----\n` +
-    suggestionsBlock +
-    `\nConcrete task:\n` +
-    `  * Project name: ${project}\n` +
-    `  * Source folder: uploads/${project}/ (relative to the current working directory)\n` +
-    `  * Output JSON file: reports/${project}-findings.json\n` +
-    `  * Follow the schema in samples/example-findings.json exactly.\n` +
-    `  * Do NOT modify any file under uploads/. Read-only review.\n` +
-    `  * Do NOT ask clarifying questions — proceed with sensible defaults.\n` +
-    `  * When done, print ONLY the concise summary described in the final step of the agent instructions.\n` +
-    `  * WRITE the JSON file before printing the summary.\n` +
-    (clientSuggestions ?
-       `  * Honor the CLIENT SUGGESTIONS block above using the baseline-AS-IS annotation rule:\n` +
-       `    run the full baseline FIRST and never alter a baseline finding. For every baseline\n` +
-       `    finding, if a client rule relates to it, keep all baseline fields unchanged, flip\n` +
-       `    "source" to "client" and populate "clientNote" with a 1–2 sentence summary of the\n` +
-       `    specific client instruction that applies. Also add any client-only findings. The\n` +
-       `    final count MUST be >= the baseline-only count.\n`
-       : '') +
-    '';
-
   const findingsPath = path.join(ROOT, 'reports', `${project}-findings.json`);
-  const preMtime = fs.existsSync(findingsPath) ? fs.statSync(findingsPath).mtimeMs : 0;
 
-  // Delete any stale PDF / Excel from a previous run for this same project
-  // name BEFORE kicking off the review. The UI's status poller watches these
-  // files on disk; if we leave them in place the Download buttons would
-  // appear while the current review is still running, pointing at the OLD
-  // output. Non-fatal if deletion fails.
+  // Delete stale PDF/XLSX from a prior run BEFORE kicking off the review.
   const stalePdf  = path.join(ROOT, 'reports', `${project}-review.pdf`);
   const staleXlsx = path.join(ROOT, 'reports', `${project}-review.xlsx`);
   for (const p of [stalePdf, staleXlsx]) {
@@ -817,68 +726,48 @@ async function handleReview(req, res) {
     }
   }
 
-  // ── Deterministic cache: if the upload folder AND the agent instructions
-  // haven't changed a byte, reuse the previous findings JSON instead of
-  // re-invoking the (stochastic) LLM. The LLM has no temperature-0 knob on
-  // the `claude` CLI, so caching is the ONLY way to guarantee that "same
-  // project → same findings" holds across runs.
-  //
-  // The cache invalidates automatically when:
-  //   * any file in uploads/<project>/ changes, OR
-  //   * any file in .claude/agents/*.md changes.
-  // The old `force` bypass has been removed on purpose: forcing a fresh
-  // LLM run would immediately reintroduce nondeterminism.
+  // Deterministic content-addressed cache.
   const sourceHash = hashUploadFolder(uploadDir);
-
-  // Deterministic, content-addressed cache. The UI auto-generates a new
-  // timestamped project name on every page load, so two uploads of the
-  // same content under different project names used to miss cache and
-  // trigger a fresh (stochastic) LLM run, which produces slightly different
-  // findings each time — 71 one run, 78 the next. Keying by content hash
-  // means identical bytes ALWAYS return identical findings.
   const contentCacheDir  = path.join(ROOT, 'reports', '.cache');
   const contentCachePath = path.join(contentCacheDir, `${sourceHash}.json`);
 
-  // When FD is present we require the cached entry to ALSO have a parsed
-  // approachAnalysis — otherwise the cache was built under old server code
-  // that never ran the dedicated FD analysis. Accepting such a cache entry
-  // would silently return a stale (wrong) suggestedApproach forever.
   const cacheIsFresh = (payload) => {
     if (!payload || payload._sourceHash !== sourceHash) return false;
+    // Reject entries produced by a different backend (e.g. the old
+    // Claude-CLI subprocess path). Only accept cache created by AI Core.
+    if (payload._backend !== 'aicore') {
+      console.log(`[review] cache REJECTED — entry backend="${payload._backend || 'unknown'}" (expected "aicore")`);
+      return false;
+    }
     if (functionalDesign && !payload.approachAnalysis) {
-      console.log(`[review] cache REJECTED — FD uploaded but cached entry lacks approachAnalysis (pre-FD-isolation build)`);
+      console.log(`[review] cache REJECTED — FD uploaded but cached entry lacks approachAnalysis`);
       return false;
     }
     return true;
   };
 
   let cacheHit = false;
-  // 1) Project-scoped cache (findings file already exists with matching hash)
   if (fs.existsSync(findingsPath)) {
     try {
       const prev = JSON.parse(fs.readFileSync(findingsPath, 'utf8'));
       if (cacheIsFresh(prev)) {
         cacheHit = true;
-        console.log(`[review] cache HIT (project) project="${project}" hash=${sourceHash.slice(0, 12)}… — skipping claude`);
+        console.log(`[review] cache HIT (project) project="${project}" hash=${sourceHash.slice(0, 12)}…`);
       }
     } catch {}
   }
-  // 2) Cross-project content-addressed cache
   if (!cacheHit && fs.existsSync(contentCachePath)) {
     try {
       const cached = JSON.parse(fs.readFileSync(contentCachePath, 'utf8'));
       if (cacheIsFresh(cached)) {
-        // Rewrite the project name on the cached payload so downstream
-        // exports still carry the user's current project label.
         cached.project = project;
         fs.mkdirSync(path.dirname(findingsPath), { recursive: true });
         fs.writeFileSync(findingsPath, JSON.stringify(cached, null, 2), 'utf8');
         cacheHit = true;
-        console.log(`[review] cache HIT (content) project="${project}" hash=${sourceHash.slice(0, 12)}… — reused from .cache/`);
-      } else if (functionalDesign) {
-        // Delete the poisoned entry so it can't trip us again on the next
-        // review of the same content.
-        try { fs.unlinkSync(contentCachePath); console.log(`[review] removed poisoned cache entry ${sourceHash.slice(0, 12)}…`); } catch {}
+        console.log(`[review] cache HIT (content) project="${project}" hash=${sourceHash.slice(0, 12)}…`);
+      } else {
+        // Delete the poisoned/stale entry so it can't trip us again.
+        try { fs.unlinkSync(contentCachePath); console.log(`[review] removed stale cache entry ${sourceHash.slice(0, 12)}…`); } catch {}
       }
     } catch {}
   }
@@ -886,35 +775,51 @@ async function handleReview(req, res) {
     console.log(`[review] cache MISS project="${project}" hash=${sourceHash.slice(0, 12)}…`);
   }
 
-  let review;
-  if (cacheHit) {
-    // Skip the LLM entirely — reuse the existing findings JSON.
-    review = { code: 0, stdout: '', stderr: '', timedOut: false, cached: true };
-  } else {
-    // Prompt goes to a file, then we pipe it into claude via stdin. This avoids:
-    //  - Windows argv length + newline limits.
-    //  - Node's EINVAL when spawning `.cmd` files without a shell (Node 20+).
-    const promptFile = path.join(ROOT, 'reports', `.prompt-${project}.txt`);
-    fs.writeFileSync(promptFile, prompt, 'utf8');
+  // ─── Call AI Core (unless the cache already answered) ───────────────────
+  if (!cacheHit) {
+    // Collect source files to inline into the prompt.
+    const files = collectSourceFiles(uploadDir);
+    if (files.length === 0) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: `No source files found under uploads/${project}/ (sidecar folders .functional-design and .client-suggestions excluded).`,
+      });
+    }
+    const totalChars = files.reduce((n, f) => n + f.content.length, 0);
+    const approxTokens = Math.round(totalChars / 4);
+    console.log(`[review] inlining ${files.length} files, ${totalChars} chars (~${approxTokens} tokens)`);
+    if (approxTokens > 170_000) {
+      console.warn(`[review] WARNING: project is very large (~${approxTokens} tokens). May exceed model context.`);
+    }
 
-    const isWin = process.platform === 'win32';
-    // One-string commands so the shell (cmd /S /c or sh -c) parses the quotes,
-    // not Node's argv quoter. This avoids the `\"` vs `""` mismatch cmd.exe hits.
-    const winCmd = `type "${promptFile}" | "${CLAUDE_BIN}" -p --permission-mode bypassPermissions --dangerously-skip-permissions --output-format text`;
-    const nixCmd = `cat "${promptFile}" | "${CLAUDE_BIN}" -p --permission-mode bypassPermissions --dangerously-skip-permissions --output-format text`;
-    console.log(`[review] launching claude bin=${CLAUDE_BIN} for project="${project}"`);
-    console.log(`[review] cmd: ${isWin ? winCmd : nixCmd}`);
-    const claudePromise = runProcess(
-      isWin ? winCmd : nixCmd,
-      [],
-      { timeoutMs: 8 * 60 * 1000, shell: true }
-    );
+    // Build the user message. The agent's system prompt (loaded from
+    // sap-code-reviewer.md) handles HOW to review; the user message supplies
+    // WHAT to review plus the one critical behavioral override: no filesystem
+    // access, return JSON inline.
+    const userMessage =
+      `Project name: ${project}\n\n` +
+      `IMPORTANT — SDK MODE:\n` +
+      `You are running via the Anthropic Messages API, NOT the Claude Code CLI. You have NO file-system access.\n` +
+      `All source files to review are inlined below in the SOURCE FILES section. Do not mention Read/Write/Edit tools.\n` +
+      `Return the review as a single JSON object in your reply — no prose, no markdown fences, no preamble, no trailing commentary.\n\n` +
+      (schemaSample
+        ? `===== FINDINGS SCHEMA (follow this shape exactly) =====\n${schemaSample}\n===== END SCHEMA =====\n\n`
+        : '') +
+      suggestionsBlock +
+      `\n===== SOURCE FILES (${files.length} files, ${totalChars} chars) =====\n` +
+      files.map(f => `### File: ${f.relativePath}\n\`\`\`\n${f.content}\n\`\`\`\n`).join('\n') +
+      `\n===== END SOURCE FILES =====\n\n` +
+      `Final instruction: respond with ONLY the JSON object matching the schema above. ` +
+      `Start your reply with "{" and end with "}". No other characters before, after, or around the JSON.`;
 
-    // Launch FD analysis in parallel. This is a SEPARATE claude -p call whose
-    // only input is the Functional Design text + the artifact's exact prompt
-    // (TAXONOMY, BTP_SERVICES, AI_FIRST, REFS, UI_HOSTING, UI_TRADEOFF). It
-    // has ZERO access to the uploaded code or the code-review ruleset, so the
-    // detected tech cannot bias its recommendation.
+    // Fire the two LLM calls in parallel: main code review + isolated FD analysis.
+    console.log(`[review] calling AI Core for project="${project}"`);
+    const reviewPromise = invokeClaude({
+      system: agentBody,
+      userMessage,
+      maxTokens: 32000,
+    }).catch(err => ({ _error: err.message }));
+
     const fdAnalysisPromise = functionalDesign
       ? runFdAnalysis(functionalDesign, project).catch(e => {
           console.warn(`[fd-analysis] threw: ${e.message}`);
@@ -922,97 +827,73 @@ async function handleReview(req, res) {
         })
       : Promise.resolve(null);
 
-    // Poll for the findings JSON. When it appears (fresh write), we stop waiting
-    // on claude — it sometimes stays alive after finishing the task, which used
-    // to leave the UI spinning. We move straight to the Excel export.
-    const jsonAppeared = await new Promise((resolve) => {
-      let done = false;
-      const iv = setInterval(() => {
-        if (done) return;
-        try {
-          const st = fs.statSync(findingsPath);
-          if (st.mtimeMs > preMtime) { done = true; clearInterval(iv); resolve(true); }
-        } catch {}
-      }, 1500);
-      claudePromise.then(() => { if (!done) { done = true; clearInterval(iv); resolve(false); } });
-    });
+    const [reviewResult, fdAnalysisResult] = await Promise.all([reviewPromise, fdAnalysisPromise]);
 
-    // If the JSON is here, don't block on claude — kick off Excel now.
-    // If claude is still running, we let it finish in the background.
-    review = jsonAppeared
-      ? { code: 0, stdout: '', stderr: '', timedOut: false, stillRunning: true }
-      : await claudePromise;
-
-    console.log(`[review] json present=${jsonAppeared} claude exit=${review.code} timedOut=${review.timedOut}`);
-    try { fs.unlinkSync(promptFile); } catch {}
-
-    // Wait for the dedicated FD-analysis call to finish (whether or not the
-    // code review succeeded). Its result gets merged into the findings JSON
-    // below so the exporters see suggestedApproach + approachAnalysis.
-    const fdAnalysisResult = await fdAnalysisPromise;
-    if (functionalDesign) {
-      console.log(`[fd-analysis] final result:`,
-        fdAnalysisResult ? `recommended=${fdAnalysisResult.recommended}` : 'null');
+    if (reviewResult && typeof reviewResult === 'object' && reviewResult._error) {
+      return sendJson(res, 502, {
+        ok: false,
+        stage: 'review',
+        error: 'AI Core call failed: ' + reviewResult._error,
+      });
     }
 
-    // Stamp the source hash into the findings JSON so future re-runs of the
-    // same upload can short-circuit the LLM. Non-fatal if it fails.
-    if (fs.existsSync(findingsPath)) {
+    // Parse the JSON findings out of the response.
+    const responseText = String(reviewResult || '');
+    const stripped = responseText.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
+    const jsonText = extractJsonObject(stripped);
+    if (!jsonText) {
+      // Save the raw response for debugging.
       try {
-        const j = JSON.parse(fs.readFileSync(findingsPath, 'utf8'));
-        j._sourceHash = sourceHash;
-        j._reviewedAt = j.reviewedAt || new Date().toISOString();
-        // Merge the dedicated FD analysis into the findings JSON. The
-        // exporters only display `suggestedApproach`; `approachAnalysis` is
-        // preserved for traceability and so a future re-run can diff.
-        if (fdAnalysisResult && typeof fdAnalysisResult.recommended === 'string' && fdAnalysisResult.recommended.trim()) {
-          j.suggestedApproach = fdAnalysisResult.recommended.trim();
-          j.approachAnalysis  = fdAnalysisResult;
-        }
-        fs.writeFileSync(findingsPath, JSON.stringify(j, null, 2), 'utf8');
-        // Also write a copy into the content-addressed cache so a different
-        // project name uploading the same bytes gets the identical result.
-        try {
-          fs.mkdirSync(contentCacheDir, { recursive: true });
-          fs.writeFileSync(contentCachePath, JSON.stringify(j, null, 2), 'utf8');
-          console.log(`[review] content cache populated at .cache/${sourceHash.slice(0,12)}….json`);
-        } catch (e) {
-          console.warn('[review] could not write content cache:', e.message);
-        }
-      } catch (e) {
-        console.warn('[review] could not stamp _sourceHash:', e.message);
+        const logPath = path.join(ROOT, 'reports', `${project}-review.log.txt`);
+        fs.writeFileSync(logPath, `No JSON object found in model response.\n\n--- RESPONSE ---\n${responseText}\n`, 'utf8');
+      } catch {}
+      return sendJson(res, 502, {
+        ok: false,
+        stage: 'parse',
+        error: 'Model did not return a JSON object. See reports/' + project + '-review.log.txt for the raw response.',
+        preview: responseText.slice(0, 1000),
+      });
+    }
+
+    let findings;
+    try { findings = JSON.parse(jsonText); }
+    catch (_e1) {
+      try { findings = JSON.parse(jsonText.replace(/,\s*([}\]])/g, '$1')); }
+      catch (e2) {
+        return sendJson(res, 502, {
+          ok: false,
+          stage: 'parse',
+          error: 'Findings JSON parse failed: ' + e2.message,
+          preview: jsonText.slice(0, 1000),
+        });
       }
     }
-  }
 
-  if (!fs.existsSync(findingsPath)) {
-    // Save the transcript so the user can recover the findings even if claude
-    // couldn't write the JSON itself.
+    // Stamp provenance + merge FD analysis result.
+    findings._sourceHash = sourceHash;
+    findings._backend    = 'aicore';
+    findings._reviewedAt = findings.reviewedAt || new Date().toISOString();
+    if (fdAnalysisResult && typeof fdAnalysisResult.recommended === 'string' && fdAnalysisResult.recommended.trim()) {
+      findings.suggestedApproach = fdAnalysisResult.recommended.trim();
+      findings.approachAnalysis  = fdAnalysisResult;
+    }
+
+    // Write the findings file.
+    try { fs.mkdirSync(path.dirname(findingsPath), { recursive: true }); } catch {}
+    fs.writeFileSync(findingsPath, JSON.stringify(findings, null, 2), 'utf8');
+    console.log(`[review] wrote findings path=${findingsPath}`);
+
+    // Populate the content-addressed cache.
     try {
-      const logPath = path.join(ROOT, 'reports', `${project}-review.log.txt`);
-      fs.writeFileSync(logPath, `EXIT ${review.code}  timedOut=${review.timedOut}\n\n--- STDOUT ---\n${review.stdout}\n\n--- STDERR ---\n${review.stderr}\n`, 'utf8');
-    } catch {}
-    // Give a much more actionable error message.
-    const hint = review.timedOut
-      ? 'Timed out after 5 minutes — the `claude` CLI was killed. It may be waiting for interactive input or auth. Try running it once manually in this folder to complete any first-run setup.'
-      : review.code === -1
-        ? 'The `claude` CLI could not be started. Check that it is on PATH (`where claude`) and that you can run it in the same terminal that launched this server.'
-        : review.code !== 0
-          ? `The \`claude\` CLI exited with code ${review.code}. See stderr below.`
-          : 'The `claude` CLI finished successfully but did not write reports/' + project + '-findings.json. The agent may have asked a clarifying question or been blocked by permissions.';
-    return sendJson(res, 500, {
-      ok: false,
-      stage: 'review',
-      error: 'Review finished but no findings JSON was written. ' + hint,
-      prompt,
-      exitCode: review.code,
-      claudeStdout: review.stdout.slice(-4000),
-      claudeStderr: review.stderr.slice(-4000),
-    });
+      fs.mkdirSync(contentCacheDir, { recursive: true });
+      fs.writeFileSync(contentCachePath, JSON.stringify(findings, null, 2), 'utf8');
+      console.log(`[review] content cache populated at .cache/${sourceHash.slice(0, 12)}….json`);
+    } catch (e) {
+      console.warn('[review] could not write content cache:', e.message);
+    }
   }
 
-  // 2) Generate Excel and PDF reports in parallel. Pass client aliases (if
-  //    provided by the UI) via MASK_CLIENT so the shared masker redacts them.
+  // ─── Export Excel + PDF (unchanged) ─────────────────────────────────────
   const exportEnv = { ...process.env };
   if (clientAliases) exportEnv.MASK_CLIENT = clientAliases;
   const [excel, pdf] = await Promise.all([
@@ -1027,7 +908,6 @@ async function handleReview(req, res) {
   let findings = null;
   try { findings = JSON.parse(fs.readFileSync(findingsPath, 'utf8')); } catch {}
 
-  // Slim finding breakdown for the UI dashboard: severity+category only.
   const list = findings && Array.isArray(findings.findings) ? findings.findings : [];
   const categoryBreakdown = list.reduce((acc, f) => {
     const cat = (f.category || 'other').toLowerCase();
@@ -1039,8 +919,6 @@ async function handleReview(req, res) {
   }, {});
   const blocksTransport = list.filter(f => f.blocksTransport === true).length;
 
-  // Report how many sidecar files were actually read by the agent so the UI
-  // can tell the user whether the FD / client suggestions made it in.
   const fdDir = path.join(uploadDir, FUNCTIONAL_DESIGN_DIR);
   const csDir = path.join(uploadDir, CLIENT_SUGGESTIONS_DIR);
   const fdCount = fs.existsSync(fdDir) ? fs.readdirSync(fdDir).filter(n => /\.(docx?|DOCX?)$/.test(n)).length : 0;
@@ -1054,9 +932,7 @@ async function handleReview(req, res) {
     summary: findings && findings.summary,
     technologies: findings && findings.technologies,
     suggestedApproach: findings && findings.suggestedApproach,
-    counts: findings && {
-      total: list.length,
-    },
+    counts: findings && { total: list.length },
     functionalDesignFiles: fdCount,
     clientSuggestionsFiles: csCount,
     categoryBreakdown,
@@ -1085,7 +961,6 @@ function handleStatus(req, res, url) {
 }
 
 const server = http.createServer(async (req, res) => {
-  // CORS for local development / other origins.
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
@@ -1121,17 +996,18 @@ const server = http.createServer(async (req, res) => {
     return handleReset(req, res);
   }
   if (req.method === 'GET' && url.pathname === '/api/health') {
-    const v = CLAUDE_BIN
-      ? await runProcess(CLAUDE_BIN, ['--version'], { timeoutMs: 10000, shell: true })
-      : { code: -1, stdout: '', stderr: 'claude not found on PATH' };
+    const required = ['AICORE_CLIENT_ID', 'AICORE_CLIENT_SECRET', 'AICORE_AUTH_URL', 'AICORE_BASE_URL', 'AICORE_DEPLOYMENT_ID'];
+    const missing = required.filter(k => !process.env[k]);
     return sendJson(res, 200, {
-      ok: v.code === 0,
-      claudeBin: CLAUDE_BIN,
-      claudeVersion: (v.stdout || '').trim(),
-      claudeError: v.code !== 0 ? (v.stderr || '').trim() : null,
+      ok: missing.length === 0,
+      aiCoreConfigured: missing.length === 0,
+      aiCoreMissing: missing,
+      aiCoreDeployment: process.env.AICORE_DEPLOYMENT_ID || null,
+      aiCoreResourceGroup: process.env.AICORE_RESOURCE_GROUP || 'default',
       platform: process.platform,
       cwd: ROOT,
       agentFile: fs.existsSync(path.join(ROOT, '.claude/agents/sap-code-reviewer.md')),
+      schemaSample: fs.existsSync(path.join(ROOT, 'samples', 'example-findings.json')),
     });
   }
   if (req.method === 'POST' && url.pathname === '/api/review') {
@@ -1141,25 +1017,27 @@ const server = http.createServer(async (req, res) => {
   res.writeHead(404, { 'Content-Type': 'text/plain' }).end('not found');
 });
 
-server.listen(PORT, async () => {
+server.listen(PORT, () => {
   console.log(`SAP Code Reviewer UI running on http://localhost:${PORT}/`);
-  // One-time: mark this workspace trusted so the claude CLI stops ignoring
-  // the allow-list and --dangerously-skip-permissions.
-  ensureWorkspaceTrust(ROOT);
   console.log(`POST /api/review  { "project": "<name>" }  to trigger a review.`);
-  // Startup diagnostic: verify claude is reachable.
-  if (CLAUDE_BIN) {
-    console.log(`[health] claude bin: ${CLAUDE_BIN}`);
-    const v = await runProcess(CLAUDE_BIN, ['--version'], { timeoutMs: 10000, shell: true });
-    if (v.code === 0) console.log(`[health] claude CLI OK: ${(v.stdout || '').trim()}`);
-    else console.warn(`[health] WARNING: claude --version failed (exit ${v.code}) stderr: ${(v.stderr || '').trim()}`);
+
+  // Startup diagnostic: verify AI Core config.
+  const required = ['AICORE_CLIENT_ID', 'AICORE_CLIENT_SECRET', 'AICORE_AUTH_URL', 'AICORE_BASE_URL', 'AICORE_DEPLOYMENT_ID'];
+  const missing = required.filter(k => !process.env[k]);
+  if (missing.length) {
+    console.warn(`[health] WARNING: AI Core credentials missing: ${missing.join(', ')}`);
+    console.warn(`[health] Create/update .env in the project root. Review will fail until these are set.`);
   } else {
-    console.warn(`[health] WARNING: claude CLI not found on PATH. Install with:`);
-    console.warn(`[health]   npm install -g @anthropic-ai/claude-code`);
-    console.warn(`[health] The Review button will not work until 'claude --version' runs from this folder.`);
+    console.log(`[health] AI Core configured: deployment=${process.env.AICORE_DEPLOYMENT_ID}, group=${process.env.AICORE_RESOURCE_GROUP || 'default'}`);
   }
+
   const agentPath = path.join(ROOT, '.claude/agents/sap-code-reviewer.md');
   if (!fs.existsSync(agentPath)) {
     console.warn(`[health] WARNING: agent file missing: ${agentPath}`);
+  }
+  const schemaPath = path.join(ROOT, 'samples', 'example-findings.json');
+  if (!fs.existsSync(schemaPath)) {
+    console.warn(`[health] WARNING: findings schema sample missing: ${schemaPath}`);
+    console.warn(`[health] Reviews will still run, but the model won't have a schema to follow.`);
   }
 });

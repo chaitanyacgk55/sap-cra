@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sap-cra
+  namespace: sap-cra
+  labels: { app: sap-cra }
+spec:
+  type: ClusterIP
+  selector:
+    app: sap-cra
+  ports:
+    - name: http
+      port: 5757
+      targetPort: 5757
+      protocol: TCP

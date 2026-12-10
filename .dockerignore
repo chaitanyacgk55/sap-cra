@@ -1,0 +1,26 @@
+.git
+.gitignore
+.gitattributes
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# Runtime state — never bake into the image
+node_modules
+uploads/
+reports/
+files_uploaded/
+.env
+.env.*
+*.log
+
+# CI / docs we do not need in the container
+*.md
+!README.md
+docs/
+screenshots/
+
+# Scratch
+.cache/
+.claude/mask.config.json
