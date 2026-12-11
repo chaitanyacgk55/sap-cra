@@ -12,6 +12,18 @@ spec:
     metadata:
       labels: { app: sap-cra-approuter }
     spec:
+      volumes:
+        # The XSUAA ServiceBinding Secret, mounted as files. It already carries
+        # the .metadata / label / tags / type that @sap/xsenv needs to identify
+        # it as an xsuaa binding under SERVICE_BINDING_ROOT.
+        - name: xsuaa-binding
+          secret:
+            secretName: sap-cra-xsuaa-binding
+        # xs-app.json overlaid from a ConfigMap so routing/auth config can be
+        # changed without rebuilding the image.
+        - name: xsapp
+          configMap:
+            name: approuter-xsapp
       containers:
         - name: approuter
           image: ghcr.io/chaitanyacgk55/sap-cra-approuter:v1
@@ -25,16 +37,22 @@ spec:
             # Approuter needs a (possibly empty) VCAP_APPLICATION to start.
             - name: VCAP_APPLICATION
               value: "{}"
+            # Kubernetes service-binding mode: xsenv reads bindings from here
+            # instead of VCAP_SERVICES (which it ignores inside a pod).
+            - name: SERVICE_BINDING_ROOT
+              value: /bindings
             # Forward every request to the internal app Service, carrying the JWT.
+            # timeout (ms) must exceed the longest review; default is 30s.
             - name: destinations
-              value: '[{"name":"backend","url":"http://sap-cra:5757","forwardAuthToken":true,"strictSSL":false}]'
-            # XSUAA credentials, assembled by scripts/make-approuter-secret.ps1
-            # from the existing sap-cra-xsuaa-binding Secret.
-            - name: VCAP_SERVICES
-              valueFrom:
-                secretKeyRef:
-                  name: sap-cra-approuter-secrets
-                  key: VCAP_SERVICES
+              value: '[{"name":"backend","url":"http://sap-cra:5757","forwardAuthToken":true,"strictSSL":false,"timeout":900000}]'
+          volumeMounts:
+            - name: xsuaa-binding
+              mountPath: /bindings/sap-cra-xsuaa
+              readOnly: true
+            - name: xsapp
+              mountPath: /app/xs-app.json
+              subPath: xs-app.json
+              readOnly: true
           resources:
             requests:
               cpu: "50m"
@@ -42,12 +60,19 @@ spec:
             limits:
               cpu: "500m"
               memory: "512Mi"
+          # TCP probes only: every HTTP path on the approuter requires auth, so
+          # an httpGet probe gets 401/302 and the pod is marked NotReady. A TCP
+          # check just confirms the approuter is listening.
           readinessProbe:
-            httpGet: { path: /, port: 5000 }
+            tcpSocket: { port: 5000 }
             initialDelaySeconds: 5
             periodSeconds: 10
-            # 401/302 from the login gate still means the proxy is up.
             failureThreshold: 6
+          livenessProbe:
+            tcpSocket: { port: 5000 }
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            failureThreshold: 3
 ---
 apiVersion: v1
 kind: Service

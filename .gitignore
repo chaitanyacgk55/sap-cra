@@ -5,6 +5,7 @@ reports/*.json
 reports/*.xlsx
 reports/*.pdf
 reports/*.html
+reports/*.txt
 reports/.cache/
 mask.config.json
 .claude/settings.local.json
