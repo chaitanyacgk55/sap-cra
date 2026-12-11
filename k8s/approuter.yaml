@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sap-cra-approuter
+  namespace: sap-cra
+  labels: { app: sap-cra-approuter }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: sap-cra-approuter }
+  template:
+    metadata:
+      labels: { app: sap-cra-approuter }
+    spec:
+      containers:
+        - name: approuter
+          image: ghcr.io/chaitanyacgk55/sap-cra-approuter:v1
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5000
+              name: http
+          env:
+            - name: PORT
+              value: "5000"
+            # Approuter needs a (possibly empty) VCAP_APPLICATION to start.
+            - name: VCAP_APPLICATION
+              value: "{}"
+            # Forward every request to the internal app Service, carrying the JWT.
+            - name: destinations
+              value: '[{"name":"backend","url":"http://sap-cra:5757","forwardAuthToken":true,"strictSSL":false}]'
+            # XSUAA credentials, assembled by scripts/make-approuter-secret.ps1
+            # from the existing sap-cra-xsuaa-binding Secret.
+            - name: VCAP_SERVICES
+              valueFrom:
+                secretKeyRef:
+                  name: sap-cra-approuter-secrets
+                  key: VCAP_SERVICES
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet: { path: /, port: 5000 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            # 401/302 from the login gate still means the proxy is up.
+            failureThreshold: 6
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sap-cra-approuter
+  namespace: sap-cra
+  labels: { app: sap-cra-approuter }
+spec:
+  selector: { app: sap-cra-approuter }
+  ports:
+    - port: 5000
+      targetPort: 5000
+      name: http

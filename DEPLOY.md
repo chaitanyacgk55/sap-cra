@@ -135,37 +135,21 @@ kubectl create secret docker-registry ghcr-pull `
 
 ---
 
-## 6. Create the main Secret (AI Core + XSUAA credentials)
+## 6. Create the main Secret (AI Core credentials)
 
-Build the Secret from your `.env` plus a few values pulled out of `xsuaa-key.json`.
+> **The app does not need XSUAA credentials at runtime.** The server code
+> (`scripts/server.js`) only reads the six `AICORE_*` variables; it has no XSUAA
+> auth library (`xssec`/`passport`) and never reads `VCAP_SERVICES`. JWT
+> validation happens entirely at the **APIRule gateway** (step 9), before a
+> request reaches the pod. So the Secret is built from `.env` alone — there is no
+> `xsuaa.env` / `xsuaa-key.json` to create.
 
-From `xsuaa-key.json` (opened in any editor), grab the following five values:
-
-| Field in xsuaa-key.json | → export as env var |
-|---|---|
-| `clientid`              | `XSUAA_CLIENT_ID`      |
-| `clientsecret`          | `XSUAA_CLIENT_SECRET`  |
-| `url`                   | `XSUAA_URL`            |
-| `xsappname`             | `XSUAA_XSAPPNAME`      |
-| `uaadomain`             | `XSUAA_UAA_DOMAIN`     |
-
-Create a plain-text `xsuaa.env` file (gitignored, same format as `.env`):
-
-```ini
-XSUAA_CLIENT_ID=sb-sap-cra!t123456
-XSUAA_CLIENT_SECRET=<redacted>
-XSUAA_URL=https://<subdomain>.authentication.sap.hana.ondemand.com
-XSUAA_XSAPPNAME=sap-cra!t123456
-XSUAA_UAA_DOMAIN=authentication.sap.hana.ondemand.com
-```
-
-Then create the Kubernetes Secret from both env files:
+Create the Kubernetes Secret from `.env`:
 
 ```powershell
 kubectl create secret generic sap-cra-secrets `
   --namespace sap-cra `
-  --from-env-file=.env `
-  --from-env-file=xsuaa.env
+  --from-env-file=.env
 ```
 
 Verify:
@@ -174,7 +158,8 @@ Verify:
 kubectl get secret sap-cra-secrets -n sap-cra -o jsonpath='{.data}' | ConvertFrom-Json | Get-Member -MemberType NoteProperty | Select Name
 ```
 
-You should see 11 keys (6 from `.env` + 5 from `xsuaa.env`).
+You should see 6 keys: `AICORE_CLIENT_ID`, `AICORE_CLIENT_SECRET`, `AICORE_AUTH_URL`,
+`AICORE_BASE_URL`, `AICORE_DEPLOYMENT_ID`, `AICORE_RESOURCE_GROUP`.
 
 ---
 
