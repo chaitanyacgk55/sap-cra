@@ -1,0 +1,41 @@
+# Declarative deployment of SAP Code Reviewer to Kyma.
+#
+#   kubectl apply -k .
+#
+# One command brings up the whole stack. Secrets never live in git:
+#   - sap-cra-xsuaa-binding is created by the BTP service operator (xsuaa.yaml).
+#   - sap-cra-secrets (AI Core creds) is generated here from the LOCAL, gitignored
+#     .env at apply time; the values transit kubectl, exactly as a manual
+#     `kubectl create secret --from-env-file=.env` would, and are never committed.
+# The approuter-xsapp ConfigMap is generated from the single source of truth
+# approuter/xs-app.json, so there is no second copy to drift.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Land every generated object (ConfigMap, Secret) in the app namespace.
+namespace: sap-cra
+
+resources:
+  - k8s/namespace.yaml
+  - k8s/xsuaa.yaml
+  - k8s/pvc.yaml
+  - k8s/deployment.yaml
+  - k8s/service.yaml
+  - k8s/approuter.yaml
+  - k8s/apirule.yaml
+
+configMapGenerator:
+  - name: approuter-xsapp
+    files:
+      - xs-app.json=approuter/xs-app.json
+
+secretGenerator:
+  - name: sap-cra-secrets
+    envs:
+      - .env
+
+# Keep stable names (approuter-xsapp, sap-cra-secrets) so the manifests that
+# reference them by name keep working, and so `kubectl apply -f k8s/...` still
+# works alongside `kubectl apply -k .`.
+generatorOptions:
+  disableNameSuffixHash: true
