@@ -1,350 +1,291 @@
 # Deploy SAP Code Reviewer to BTP Kyma + Work Zone
 
-Step-by-step cookbook. Run every command from the project root
+Run every command from the project root
 (`C:\Users\chaitanya.kakade\OneDrive - Accenture\Desktop\SAP-Code-Reviewer`)
-unless stated otherwise. Everything is one-shot except the BTP Cockpit clicks.
+unless stated otherwise. The whole cluster side is **one command**
+(`kubectl apply -k .`); the only manual pieces are the BTP Cockpit clicks.
 
-Total time once prerequisites are in place: **~30 minutes**.
+## Architecture
+
+The app is a Node.js server (upload UI + SAP AI Core code review) with **no
+built-in auth**. Everything in front of it provides access control:
+
+```
+Work Zone tile (external URL, new window)
+      |  https://sap-cra.a0967b4.kyma.ondemand.com
+      v
+Kyma Istio Gateway   (APIRule v2, noAuth, 900s timeout)
+      |  http://sap-cra-approuter:5000
+      v
+SAP Approuter        (XSUAA OAuth2 login + "Reviewer" scope check)
+      |  http://sap-cra:5757  (internal ClusterIP)
+      v
+sap-cra app          (Node.js UI + AI Core review)
+```
+
+The gateway is `noAuth` on purpose: a browser opening the tile carries no bearer
+token, and the APIRule `jwt` handler cannot perform an interactive login. The
+**Approuter** does the XSUAA auth-code flow and enforces the scope, then forwards
+to the internal app.
 
 ---
 
 ## 0. One-time prerequisites
 
-| # | What | Where | Notes |
-|---|------|-------|-------|
-| 0.1 | Kyma runtime entitled + provisioned | BTP Cockpit → Entitlements | 20–40 min to provision. Skip if already done. |
-| 0.2 | Kubeconfig downloaded + kubectl works | BTP Cockpit → Kyma → **Kubeconfig** | Save as `%USERPROFILE%\.kube\config`. Verify: `kubectl get ns` returns namespaces incl. `kyma-system`. |
-| 0.3 | Docker Desktop running | Local | `docker ps` must succeed. |
-| 0.4 | GitHub Personal Access Token with `write:packages` and `read:packages` | <https://github.com/settings/tokens/new?scopes=write:packages,read:packages> | Needed to push to GHCR. Save the token. |
-| 0.5 | Work Zone (standard or advanced edition) subscribed | BTP Cockpit → Instances & Subscriptions | Subscribe if not already. |
+| # | What | Where / Notes |
+|---|------|---------------|
+| 0.1 | Kyma runtime entitled + provisioned | BTP Cockpit → Entitlements. 20–40 min to provision. |
+| 0.2 | `kubectl` + `kubelogin` installed, Kyma context active | Installed at `%USERPROFILE%\bin` (on PATH). `kubectl get ns` triggers the browser OIDC login and lists namespaces. |
+| 0.3 | cluster-admin for your user | A ClusterRoleBinding bound to your email. |
+| 0.4 | Container images built **and public** on GHCR | Built by GitHub Actions — see §2. **No local Docker needed.** |
+| 0.5 | `.env` present locally (gitignored) | The six `AICORE_*` vars. Required so the app Secret can be generated at apply time. |
+| 0.6 | SAP Build Work Zone subscribed | BTP Cockpit → Instances & Subscriptions. |
+| 0.7 | `Launchpad_Admin` role collection assigned to you | To build the Work Zone tile (§5). |
 
 ---
 
-## 1. Create the XSUAA service instance + binding (Kyma way)
+## 1. Primary path — deploy the whole stack with Kustomize
 
-> **Why the Cockpit wizard's "Next" is disabled for Kyma:** the *Instances and
-> Subscriptions → Create* wizard only targets Cloud Foundry spaces. Kyma has no CF
-> space, so the button stays greyed out. In Kyma you create the service instance
-> **inside the cluster** — either from the Kyma Dashboard (below) or with `kubectl`.
-> The binding then drops the XSUAA credentials into a Secret in your namespace.
-
-First make sure the namespace exists (safe to run now; step 5 repeats it harmlessly):
+From the project root:
 
 ```powershell
-kubectl apply -f k8s/namespace.yaml
+kubectl apply -k .
 ```
 
-### 1a. Create the instance + binding from the Kyma Dashboard (recommended)
+That single command, driven by [`kustomization.yaml`](kustomization.yaml), creates
+**everything**:
 
-1. BTP Cockpit → your subaccount → **Kyma** → **Link to dashboard** (opens the Kyma Dashboard).
-2. Top-left namespace dropdown → select **`sap-cra`**.
-3. Left menu → **Service Management → Service Instances → Create Service Instance**:
-   - **Name:** `sap-cra-xsuaa`
-   - **Offering:** `xsuaa` (Authorization and Trust Management Service)
-   - **Plan:** `application`
-   - **Parameters:** switch to the **YAML/JSON** tab and paste the *contents* of
-     [`xs-security.json`](xs-security.json). Click **Create**.
-4. Wait until the instance shows **status: provisioned** (a few seconds), then
-   left menu → **Service Bindings → Create Service Binding**:
-   - **Name:** `sap-cra-xsuaa-binding`
-   - **Service Instance:** `sap-cra-xsuaa`
-   - Click **Create**.
+- `namespace.yaml` — namespace `sap-cra`
+- `xsuaa.yaml` — XSUAA `ServiceInstance` + `ServiceBinding` (the BTP operator drops
+  the credentials into the `sap-cra-xsuaa-binding` Secret)
+- `pvc.yaml`, `deployment.yaml`, `service.yaml` — the app
+- `approuter.yaml` — the Approuter Deployment + Service
+- `apirule.yaml` — the v2 APIRule (gateway → approuter)
+- **generated `approuter-xsapp` ConfigMap** — from `approuter/xs-app.json`
+  (single source of truth; no manual `kubectl create configmap`)
+- **generated `sap-cra-secrets` Secret** — from the local gitignored `.env`
+  (AI Core creds never enter git)
 
-The binding creates a Kubernetes Secret named `sap-cra-xsuaa-binding` in the
-`sap-cra` namespace containing the XSUAA credentials. Pull the values you need for
-the APIRule (step 9) straight out of it:
+### Watch it come up
 
 ```powershell
-# clientid / clientsecret / url / xsappname — handy to confirm the binding worked
-kubectl get secret sap-cra-xsuaa-binding -n sap-cra -o jsonpath="{.data.url}" | %{ [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) }
+kubectl get pods -n sap-cra -w          # both sap-cra and sap-cra-approuter -> 2/2 Running
+kubectl get apirule sap-cra -n sap-cra -o jsonpath='{.status.state}'   # Ready
 ```
 
-That `url` (e.g. `https://<XSUAA_SUBDOMAIN>.authentication.<REGION>.hana.ondemand.com`)
-gives you the two placeholders the APIRule needs:
+> **On a fresh cluster**, the Approuter pod may wait briefly (`ContainerCreating`)
+> while the BTP operator reconciles the `sap-cra-xsuaa-binding` Secret — it
+> recovers automatically once the binding is `READY`.
 
-- **`<XSUAA_SUBDOMAIN>`** = the first label of that host
-- **`<REGION>`** = the region segment (e.g. `eu10`, `us10`)
-
-### 1b. Or create it with kubectl (scriptable alternative)
-
-If you prefer YAML over clicking, apply [`k8s/xsuaa.yaml`](k8s/xsuaa.yaml) (created
-below) which defines both the `ServiceInstance` and `ServiceBinding`:
+Confirm the app is healthy and AI Core is wired up:
 
 ```powershell
-kubectl apply -f k8s/xsuaa.yaml
-kubectl get serviceinstance,servicebinding -n sap-cra
+kubectl logs -n sap-cra deploy/sap-cra -c server --tail=50
+# expect:
+#   SAP Code Reviewer UI running on http://localhost:5757/
+#   [health] AI Core configured: deployment=d695aea1a160ae51, group=code-reviewer
 ```
 
-Wait for both to report `READY: True`.
+The app is now live at `https://sap-cra.a0967b4.kyma.ondemand.com` (opening it
+directly 401/redirects to login — expected; the tile handles SSO).
+
+> **Why `apply -k` is the documented path:** one reproducible command, no
+> imperative `kubectl create configmap/secret` steps to forget, no drift between
+> `approuter/xs-app.json` and the running config, and secrets never live in git.
+> The per-file sequence in the Appendix still works and is kept for reference.
 
 ---
 
-## 2. Build the Docker image
+## 2. Build the images (GitHub Actions → GHCR)
+
+The organization prohibits Docker Desktop, so images are built in the cloud.
+[`.github/workflows/build.yml`](.github/workflows/build.yml) has two jobs that, on
+push to `btp-deploy`, build and push:
+
+- `ghcr.io/chaitanyacgk55/sap-cra:v1` (app)
+- `ghcr.io/chaitanyacgk55/sap-cra-approuter:v1` (Approuter)
 
 ```powershell
-docker build -t ghcr.io/chaitanyacgk55/sap-cra:v1 .
+git push origin btp-deploy      # triggers the build
 ```
 
-Smoke-test it locally before pushing:
+Then **make both packages public** (the pods pull anonymously — there is no
+image-pull secret):
 
-```powershell
-docker run --rm -p 5757:5757 --env-file .env ghcr.io/chaitanyacgk55/sap-cra:v1
-```
+- `sap-cra` → Package settings → Change visibility → **Public**
+- `sap-cra-approuter` → Package settings → Change visibility → **Public**
 
-Open <http://localhost:5757/> in a browser — you should see the familiar UI. Ctrl+C to stop.
+> A private package, or a stale/invalid pull secret, makes GHCR return **403** and
+> the pod sits in `ImagePullBackOff`. Public image + no pull secret avoids this.
 
 ---
 
-## 3. Push the image to GHCR
+## 3. The app Secret (AI Core creds) — handled for you
 
-```powershell
-# Log in to GHCR (use the PAT from step 0.4, NOT your GitHub password)
-echo <YOUR_GITHUB_PAT> | docker login ghcr.io -u chaitanyacgk55 --password-stdin
+`kubectl apply -k .` generates `sap-cra-secrets` from `.env` automatically, so you
+normally do nothing here. For reference, the app reads **only** these six keys
+(it has no XSUAA library and never reads `VCAP_SERVICES` — auth is at the
+gateway/Approuter):
 
-# Push
-docker push ghcr.io/chaitanyacgk55/sap-cra:v1
+```
+AICORE_CLIENT_ID  AICORE_CLIENT_SECRET  AICORE_AUTH_URL
+AICORE_BASE_URL   AICORE_DEPLOYMENT_ID  AICORE_RESOURCE_GROUP
 ```
 
-Confirm at <https://github.com/chaitanyacgk55?tab=packages>.
-
----
-
-## 4. Point kubectl at your Kyma cluster
+To create it by hand instead (if you are not using Kustomize):
 
 ```powershell
-# Confirm context
-kubectl config current-context
-kubectl get ns
-```
-
-If `current-context` is empty, re-download the kubeconfig from BTP Cockpit → Kyma → **Kubeconfig**.
-
----
-
-## 5. Create namespace + image-pull secret
-
-```powershell
-kubectl apply -f k8s/namespace.yaml
-
-kubectl create secret docker-registry ghcr-pull `
-  --namespace sap-cra `
-  --docker-server=ghcr.io `
-  --docker-username=chaitanyacgk55 `
-  --docker-password=<YOUR_GITHUB_PAT>
+kubectl create secret generic sap-cra-secrets --namespace sap-cra --from-env-file=.env
 ```
 
 ---
 
-## 6. Create the main Secret (AI Core credentials)
+## 4. Assign the Role Collection
 
-> **The app does not need XSUAA credentials at runtime.** The server code
-> (`scripts/server.js`) only reads the six `AICORE_*` variables; it has no XSUAA
-> auth library (`xssec`/`passport`) and never reads `VCAP_SERVICES`. JWT
-> validation happens entirely at the **APIRule gateway** (step 9), before a
-> request reaches the pod. So the Secret is built from `.env` alone — there is no
-> `xsuaa.env` / `xsuaa-key.json` to create.
+The `SAPCodeReviewer_Reviewer` role collection is created with the XSUAA instance
+(from [`xs-security.json`](xs-security.json)). **Every reviewer — including you for
+testing — must have it**, or the Approuter's scope check returns **403 after a
+successful login**.
 
-Create the Kubernetes Secret from `.env`:
+- BTP Cockpit → **Security → Users** → pick the user → **Role Collections** →
+  **Assign Role Collection** → `SAPCodeReviewer_Reviewer`.
 
-```powershell
-kubectl create secret generic sap-cra-secrets `
-  --namespace sap-cra `
-  --from-env-file=.env
-```
-
-Verify:
-
-```powershell
-kubectl get secret sap-cra-secrets -n sap-cra -o jsonpath='{.data}' | ConvertFrom-Json | Get-Member -MemberType NoteProperty | Select Name
-```
-
-You should see 6 keys: `AICORE_CLIENT_ID`, `AICORE_CLIENT_SECRET`, `AICORE_AUTH_URL`,
-`AICORE_BASE_URL`, `AICORE_DEPLOYMENT_ID`, `AICORE_RESOURCE_GROUP`.
+After assigning, open the app in a **fresh/incognito window** so a new token
+carries the `Reviewer` scope.
 
 ---
 
-## 7. Create the PVC
+## 5. Create the Work Zone tile
 
-```powershell
-kubectl apply -f k8s/pvc.yaml
-kubectl get pvc -n sap-cra
-```
-
-Status should become `Bound` within 30 seconds.
-
----
-
-## 8. Deploy + expose
-
-```powershell
-kubectl apply -f k8s/deployment.yaml
-kubectl apply -f k8s/service.yaml
-```
-
-Watch the pod come up:
-
-```powershell
-kubectl get pods -n sap-cra -w
-```
-
-Wait for `1/1 Running`. Then check startup logs:
-
-```powershell
-kubectl logs -n sap-cra deploy/sap-cra --tail=50
-```
-
-Expected:
+The app is hosted in Kyma and reached by URL, so it does **not** appear under BTP
+"HTML5 Applications." Work Zone links to it as an **external-URL tile**, built by
+hand. The content chain (standard edition):
 
 ```
-SAP Code Reviewer UI running on http://localhost:5757/
-[health] AI Core configured: deployment=d695aea1a160ae51, group=code-reviewer
+App  ->  Group  ->  Page  ->  Space  ->  Role (Everyone)  ->  Site (published)
 ```
 
----
+Values used in this deployment:
 
-## 9. Edit and apply the APIRule
-
-Find your Kyma subdomain:
-
-```powershell
-kubectl get configmap shoot-info -n kube-system -o jsonpath='{.data.domain}'
-```
-
-Example output: `c-1234567.kyma.ondemand.com`.
-
-Also from `xsuaa-key.json`, note:
-
-- `url` → e.g. `https://my-subacc.authentication.eu10.hana.ondemand.com`
-  - `<XSUAA_SUBDOMAIN>` is `my-subacc`
-  - `<REGION>` is `eu10`
-
-Open `k8s/apirule.yaml` and replace the three placeholders:
-
-| Placeholder | With |
+| Object | Value |
 |---|---|
-| `<KYMA_SUBDOMAIN>` | `c-1234567.kyma.ondemand.com` |
-| `<XSUAA_SUBDOMAIN>` (twice) | `my-subacc` |
-| `<REGION>` (twice) | `eu10` |
+| **App (tile)** | `SAP Code Reviewer` — URL `https://sap-cra.a0967b4.kyma.ondemand.com`, **open in New Window**; Semantic Object `SAPCodeReviewer`, Action `review`; icon `sap-icon://inspection` |
+| **Group** | `Code Review Tools` |
+| **Page** | `AI Tools` (a **section on the page** contains the group/app) |
+| **Space** | contains the `AI Tools` page |
+| **Role** | `Everyone` (for the first test) — must list the **App, the Group, and the Space** |
+| **Site** | `Reviewer Launchpad` — **Set as Default**, then **Publish** |
 
-Apply:
+Steps in Work Zone **Site Manager**:
 
-```powershell
-kubectl apply -f k8s/apirule.yaml
-```
-
-Verify:
-
-```powershell
-kubectl get apirule -n sap-cra
-```
-
-Status column should read `OK`.
-
-Your app is now live at:
-
-```
-https://sap-cra.c-1234567.kyma.ondemand.com
-```
-
-(Opening it directly in a browser will hit the JWT gate — expected. The tile in the next
-step takes care of login.)
+1. Content Manager → **Create → App**: title, subtitle, icon, Navigation
+   (Semantic Object + Action), and the external **URL** (open in new window).
+2. Content Manager → **Create → Group** `Code Review Tools`; add the app to it.
+3. Create a **Page** `AI Tools`; add a **section** that contains the group.
+   *(A group in a Role alone is not enough — the Page needs the app/group placed
+   in a section.)*
+4. Open the **`Everyone` Role** → Edit → add the **App, the Group, and the Space**.
+5. Site Directory → **Create Site** `Reviewer Launchpad` → **Set as Default** →
+   **Publish**.
 
 ---
 
-## 10. Assign the Role Collection
+## 6. End-to-end verification
 
-The `SAPCodeReviewer_Reviewer` role collection was created automatically when you uploaded
-`xs-security.json`. Assign it to each reviewer:
-
-- BTP Cockpit → **Users** → pick the reviewer → **Role Collections** → **Assign Role Collection**
-- Pick `SAPCodeReviewer_Reviewer` → **Assign**.
-
-Repeat for each person who needs access.
-
----
-
-## 11. Create the Work Zone tile
-
-BTP Cockpit → **Instances and Subscriptions** → open your **SAP Build Work Zone** subscription.
-
-In Work Zone Site Manager:
-
-1. **Channel Manager → Content Explorer → Create → External Content Package** (or use an
-   existing custom content package).
-2. **Content Manager → My Content → Create → Tile**:
-   - **Title:** `SAP Code Reviewer`
-   - **Subtitle:** `Automated code & extensibility review`
-   - **Icon:** `sap-icon://inspection` (or any appropriate Fiori icon)
-   - **URL:** `https://sap-cra.<YOUR_KYMA_SUBDOMAIN>` (from step 9)
-   - **Opens in:** **New Window**
-   - **Semantic Object:** `SAPCodeReviewer`
-   - **Action:** `review`
-3. Add the tile to a **Group** inside a **Site** that reviewers already see.
-4. **Publish** the site.
-
----
-
-## 12. End-to-end verification
-
-1. The reviewer opens Work Zone (their usual launchpad URL).
-2. The **SAP Code Reviewer** tile appears (because they have the role collection).
-3. Click → new window opens → XSUAA login is silent (SSO) → the reviewer sees the familiar
-   SAP Code Reviewer UI.
-4. Upload a small test project → click Review. In pod logs:
+1. Open the Work Zone site; the **SAP Code Reviewer** tile appears.
+2. Click it → new window → XSUAA login (silent SSO if already logged in) → the app
+   UI loads.
+3. Upload a small test project → **Review**. Watch the pod:
 
    ```powershell
-   kubectl logs -n sap-cra deploy/sap-cra -f
-   ```
-
-   You should see:
-
-   ```
-   [review] cache MISS project="sap-app-…" hash=…
-   [review] inlining N files, M chars (~K tokens)
-   [review] calling AI Core for project="sap-app-…"
-   [review] wrote findings path=…/reports/sap-app-…-findings.json
-   ✓ Excel report written: reports/sap-app-…-review.xlsx
+   kubectl logs -n sap-cra deploy/sap-cra -c server -f
+   # expect:
+   #   [review] calling AI Core for project=...
+   #   [review] wrote findings path=.../reports/...-findings.json
+   #   ✓ Excel report written: reports/...-review.xlsx
    ```
 
 ---
 
-## Common issues
+## Common issues (and the real fixes used)
 
-| Symptom | Fix |
-|---|---|
-| Pod stuck at `ImagePullBackOff` | `kubectl describe pod -n sap-cra` → look at the pull error. Usually the `ghcr-pull` secret is wrong — recreate step 5. |
-| Pod `CrashLoopBackOff`, logs show missing env var | Secret was created with wrong keys. Re-run step 6; make sure both files use `KEY=VALUE` lines, no quotes. |
-| APIRule status not `OK` | `kubectl describe apirule sap-cra -n sap-cra` → surfaces validation errors (missing host, wrong gateway). Usually the `<KYMA_SUBDOMAIN>` wasn't replaced. |
-| Browser hits `401` on tile click | User hasn't been assigned `SAPCodeReviewer_Reviewer` role collection (step 10). |
-| CORS error when server is accessed from the tile | Not possible — the tile opens the app in a new window at the same origin as the page it serves. If seen, look elsewhere (adblocker, proxy). |
-| Review hangs forever | `kubectl logs -n sap-cra deploy/sap-cra --tail=200` and check for `AI Core inference failed` — the enriched error in `aicore-client.js` will tell you deployment/resource-group mismatch. |
+| Symptom | Cause | Fix |
+|---|---|---|
+| `kubectl` login → **Too many requests** | SAP SSO IdP (accounts.sap.com) rate-limited the OIDC login (429) | Wait 5–10 min, don't spam retries; if stuck, clear `%USERPROFILE%\.kube\cache\oidc-login` then `kubectl get ns` |
+| `ImagePullBackOff` — **403 Forbidden** | GHCR package private, or an invalid `ghcr-pull` secret 403s even a public image | Make the package **public** and delete any pull secret: `kubectl delete secret ghcr-pull -n sap-cra --ignore-not-found` |
+| PVC stuck `Pending` | `WaitForFirstConsumer` | Expected — binds when the pod schedules |
+| APIRule apply **denied** (v1beta1) | `gateway.kyma-project.io/v1beta1` removed from the cluster | Already migrated to **v2** in `k8s/apirule.yaml` |
+| Tile → **"RBAC: access denied"** | `jwt` gateway expects a bearer token; a browser has none | Already fixed — the **Approuter** does interactive login; gateway is `noAuth` |
+| Approuter — **"No UAA service found"** | `@sap/xsenv` ignores `VCAP_SERVICES` inside a pod | Already fixed — binding Secret mounted + `SERVICE_BINDING_ROOT=/bindings` |
+| **503 "no healthy upstream"** | `httpGet` readiness probe hits the auth gate → `NotReady` | Already fixed — Approuter uses `tcpSocket` probes |
+| **ERR_TOO_MANY_REDIRECTS** | `xs-app.json` `welcomeFile:"/"` self-redirect loop | Already fixed — no `welcomeFile`; config via the `approuter-xsapp` ConfigMap |
+| **403 after a successful login** | User lacks `SAPCodeReviewer_Reviewer` | Assign it (§4); re-login in a fresh window |
+| Empty Work Zone launchpad | App/Group/Space not all in the user's Role | Add all three to `Everyone`; Page has a section with the group; **publish** |
+| `POST /api/review` → **504** | A review runs minutes; proxy ~15s default | Already fixed — APIRule `timeout: 900` + Approuter destination `"timeout":900000` |
 
 ---
 
 ## Upgrades
 
-Rebuild and redeploy:
-
 ```powershell
-docker build -t ghcr.io/chaitanyacgk55/sap-cra:v2 .
-docker push ghcr.io/chaitanyacgk55/sap-cra:v2
+# 1. Change code, push -> GitHub Actions rebuilds the images
+git push origin btp-deploy
 
-# Bump image tag in the Deployment
+# 2. Roll the Deployment to the new tag (or re-tag v1 -> bump to v2 in deployment.yaml)
 kubectl set image -n sap-cra deploy/sap-cra server=ghcr.io/chaitanyacgk55/sap-cra:v2
 kubectl rollout status -n sap-cra deploy/sap-cra
 ```
 
-No Work Zone changes needed — the tile URL stays the same.
+**Change routing/auth** (`xs-app.json`) **without an image rebuild** — Kustomize
+regenerates the ConfigMap from the file:
+
+```powershell
+# edit approuter/xs-app.json, then:
+kubectl apply -k .
+kubectl rollout restart deploy/sap-cra-approuter -n sap-cra
+```
+
+No Work Zone changes are needed on an upgrade — the tile URL stays the same.
 
 ---
 
 ## Teardown
 
 ```powershell
-kubectl delete -f k8s/apirule.yaml
-kubectl delete -f k8s/deployment.yaml -f k8s/service.yaml -f k8s/pvc.yaml
-kubectl delete secret sap-cra-secrets ghcr-pull -n sap-cra
-kubectl delete -f k8s/namespace.yaml
+kubectl delete -k .
 ```
 
-Then in BTP Cockpit: delete the XSUAA instance, the Work Zone tile, and the role collection assignment.
+Then in BTP Cockpit: delete the Work Zone tile and the role-collection assignments.
+(The XSUAA instance/binding are removed by `delete -k .` because they are declared
+in `xsuaa.yaml`.)
+
+---
+
+## Appendix — manual per-file sequence (reference)
+
+`kubectl apply -k .` is preferred. If you need to apply resources individually
+(debugging, partial rollout), the order is:
+
+```powershell
+kubectl apply -f k8s/namespace.yaml
+kubectl apply -f k8s/xsuaa.yaml                 # wait: serviceinstance + servicebinding READY
+kubectl create secret generic sap-cra-secrets -n sap-cra --from-env-file=.env
+kubectl create configmap approuter-xsapp -n sap-cra `
+  --from-file=xs-app.json=approuter/xs-app.json --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f k8s/pvc.yaml
+kubectl apply -f k8s/deployment.yaml -f k8s/service.yaml
+kubectl apply -f k8s/approuter.yaml
+kubectl apply -f k8s/apirule.yaml
+```
+
+## Resolved values (this deployment)
+
+| Item | Value |
+|---|---|
+| Namespace | `sap-cra` |
+| App URL | `https://sap-cra.a0967b4.kyma.ondemand.com` |
+| XSUAA URL | `https://public-cloud-catalyst-qrnm7uet.authentication.eu10.hana.ondemand.com` |
+| Scope | `sap-cra!t805220.Reviewer` |
+| Role collection | `SAPCodeReviewer_Reviewer` |
+| App image | `ghcr.io/chaitanyacgk55/sap-cra:v1` |
+| Approuter image | `ghcr.io/chaitanyacgk55/sap-cra-approuter:v1` |
