@@ -19,11 +19,16 @@ spec:
       securityContext:
         fsGroup: 1000       # node user inside the image
       imagePullSecrets:
-        - name: ghcr-pull
+        # Pull from Kyma's internal Docker Registry (localhost:<nodePort>, the
+        # pull address from the DockerRegistry CR status). dockerregistry-config
+        # is auto-created in this namespace by the module.
+        - name: dockerregistry-config
       containers:
         - name: server
-          image: ghcr.io/chaitanyacgk55/sap-cra:v1   # bump tag on every release
-          imagePullPolicy: IfNotPresent
+          # Built in-cluster by k8s/build/kaniko-app.yaml and pushed to the
+          # internal registry. localhost:32137 is this cluster's pull nodePort.
+          image: localhost:32137/sap-cra:v1
+          imagePullPolicy: Always   # mutable :v1 in the internal registry
           ports:
             - containerPort: 5757
               name: http

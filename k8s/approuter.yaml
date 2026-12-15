@@ -12,6 +12,9 @@ spec:
     metadata:
       labels: { app: sap-cra-approuter }
     spec:
+      imagePullSecrets:
+        # Pull the approuter image from Kyma's internal Docker Registry.
+        - name: dockerregistry-config
       volumes:
         # The XSUAA ServiceBinding Secret, mounted as files. It already carries
         # the .metadata / label / tags / type that @sap/xsenv needs to identify
@@ -26,8 +29,10 @@ spec:
             name: approuter-xsapp
       containers:
         - name: approuter
-          image: ghcr.io/chaitanyacgk55/sap-cra-approuter:v1
-          imagePullPolicy: IfNotPresent
+          # Built in-cluster by k8s/build/kaniko-approuter.yaml and pushed to the
+          # internal registry. localhost:32137 is this cluster's pull nodePort.
+          image: localhost:32137/sap-cra-approuter:v1
+          imagePullPolicy: Always
           ports:
             - containerPort: 5000
               name: http

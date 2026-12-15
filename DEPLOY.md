@@ -37,7 +37,7 @@ to the internal app.
 | 0.1 | Kyma runtime entitled + provisioned | BTP Cockpit → Entitlements. 20–40 min to provision. |
 | 0.2 | `kubectl` + `kubelogin` installed, Kyma context active | Installed at `%USERPROFILE%\bin` (on PATH). `kubectl get ns` triggers the browser OIDC login and lists namespaces. |
 | 0.3 | cluster-admin for your user | A ClusterRoleBinding bound to your email. |
-| 0.4 | Container images built **and public** on GHCR | Built by GitHub Actions — see §2. **No local Docker needed.** |
+| 0.4 | Kyma **Docker Registry** community module enabled, images built in-cluster | See §2. Images are built by **Kaniko Jobs inside the cluster** (no local Docker, no GitHub Actions) and pushed to the internal registry. |
 | 0.5 | `.env` present locally (gitignored) | The six `AICORE_*` vars. Required so the app Secret can be generated at apply time. |
 | 0.6 | SAP Build Work Zone subscribed | BTP Cockpit → Instances & Subscriptions. |
 | 0.7 | `Launchpad_Admin` role collection assigned to you | To build the Work Zone tile (§5). |
@@ -96,27 +96,45 @@ directly 401/redirects to login — expected; the tile handles SSO).
 
 ---
 
-## 2. Build the images (GitHub Actions → GHCR)
+## 2. Build the images in-cluster (Kaniko → internal registry)
 
-The organization prohibits Docker Desktop, so images are built in the cloud.
-[`.github/workflows/build.yml`](.github/workflows/build.yml) has two jobs that, on
-push to `btp-deploy`, build and push:
+**GitHub is only the code remote.** Images are built *inside* Kyma by Kaniko
+Jobs (no Docker daemon) and pushed to Kyma's internal **Docker Registry** module;
+the pods pull from there. Nothing goes through GitHub Actions or GHCR.
 
-- `ghcr.io/chaitanyacgk55/sap-cra:v1` (app)
-- `ghcr.io/chaitanyacgk55/sap-cra-approuter:v1` (Approuter)
+### 2a. Enable the Docker Registry community module (one time)
+
+Kyma Dashboard → **Modify Modules → Community Modules → Add → `docker-registry`**.
+Wait for `Ready`. Then read the cluster-assigned addresses:
 
 ```powershell
-git push origin btp-deploy      # triggers the build
+kubectl get dockerregistry default -n docker-registry -o jsonpath='{.status.internalAccess}'
 ```
 
-Then **make both packages public** (the pods pull anonymously — there is no
-image-pull secret):
+For this cluster: push `dockerregistry.docker-registry.svc.cluster.local:5000`
+(in-cluster, stable), pull `localhost:32137` (node port — **cluster-specific**).
+The `dockerregistry-config` pull secret is auto-created in `sap-cra`.
 
-- `sap-cra` → Package settings → Change visibility → **Public**
-- `sap-cra-approuter` → Package settings → Change visibility → **Public**
+> The internal registry is **development-grade** (SAP does not recommend it for
+> production). For production, push to an org registry instead and change the
+> `--destination` in the Kaniko jobs and the `image:` refs accordingly.
 
-> A private package, or a stale/invalid pull secret, makes GHCR return **403** and
-> the pod sits in `ImagePullBackOff`. Public image + no pull secret avoids this.
+### 2b. Build both images
+
+```powershell
+kubectl apply -f k8s/build/kaniko-app.yaml
+kubectl apply -f k8s/build/kaniko-approuter.yaml
+kubectl -n sap-cra wait --for=condition=complete job/kaniko-build-app --timeout=15m
+kubectl -n sap-cra wait --for=condition=complete job/kaniko-build-approuter --timeout=15m
+```
+
+Kaniko pulls the build context from the **public** GitHub repo (a code read),
+builds the `Dockerfile`s, and pushes `sap-cra:v1` and `sap-cra-approuter:v1` to
+the internal registry. Watch a build with
+`kubectl -n sap-cra logs job/kaniko-build-app -f`.
+
+> If pull address `localhost:32137` differs on your cluster, update the `image:`
+> field in `k8s/deployment.yaml` and `k8s/approuter.yaml`.
 
 ---
 
@@ -212,7 +230,8 @@ Steps in Work Zone **Site Manager**:
 | Symptom | Cause | Fix |
 |---|---|---|
 | `kubectl` login → **Too many requests** | SAP SSO IdP (accounts.sap.com) rate-limited the OIDC login (429) | Wait 5–10 min, don't spam retries; if stuck, clear `%USERPROFILE%\.kube\cache\oidc-login` then `kubectl get ns` |
-| `ImagePullBackOff` — **403 Forbidden** | GHCR package private, or an invalid `ghcr-pull` secret 403s even a public image | Make the package **public** and delete any pull secret: `kubectl delete secret ghcr-pull -n sap-cra --ignore-not-found` |
+| `ImagePullBackOff` on `localhost:32137/...` | Image not built yet, module not `Ready`, pull secret missing, or the node port changed | Run the Kaniko jobs (§2b); check `kubectl get dockerregistry default -n docker-registry -o jsonpath='{.status.state}'` is `Ready`, that `dockerregistry-config` exists in `sap-cra`, and that the `image:` node port matches `.status.internalAccess.pullAddress` |
+| Kaniko job fails on push (auth / TLS) | Wrong registry creds or TLS | The build job builds `config.json` from the `dockerregistry-config` `username`/`password` and pushes with `--insecure --skip-tls-verify`; check `kubectl -n sap-cra logs job/kaniko-build-app` |
 | PVC stuck `Pending` | `WaitForFirstConsumer` | Expected — binds when the pod schedules |
 | APIRule apply **denied** (v1beta1) | `gateway.kyma-project.io/v1beta1` removed from the cluster | Already migrated to **v2** in `k8s/apirule.yaml` |
 | Tile → **"RBAC: access denied"** | `jwt` gateway expects a bearer token; a browser has none | Already fixed — the **Approuter** does interactive login; gateway is `noAuth` |
@@ -228,13 +247,21 @@ Steps in Work Zone **Site Manager**:
 ## Upgrades
 
 ```powershell
-# 1. Change code, push -> GitHub Actions rebuilds the images
+# 1. Change code, push to GitHub (code only)
 git push origin btp-deploy
 
-# 2. Roll the Deployment to the new tag (or re-tag v1 -> bump to v2 in deployment.yaml)
-kubectl set image -n sap-cra deploy/sap-cra server=ghcr.io/chaitanyacgk55/sap-cra:v2
-kubectl rollout status -n sap-cra deploy/sap-cra
+# 2. Rebuild in-cluster (Jobs are immutable, so delete + re-apply)
+kubectl -n sap-cra delete job kaniko-build-app --ignore-not-found
+kubectl apply -f k8s/build/kaniko-app.yaml
+kubectl -n sap-cra wait --for=condition=complete job/kaniko-build-app --timeout=15m
+
+# 3. Roll the Deployment (imagePullPolicy: Always re-pulls the rebuilt :v1)
+kubectl rollout restart -n sap-cra deploy/sap-cra
+kubectl rollout status  -n sap-cra deploy/sap-cra
 ```
+
+(Same three steps with `kaniko-build-approuter` / `deploy/sap-cra-approuter` for
+the Approuter.)
 
 **Change routing/auth** (`xs-app.json`) **without an image rebuild** — Kustomize
 regenerates the ConfigMap from the file:
@@ -287,5 +314,7 @@ kubectl apply -f k8s/apirule.yaml
 | XSUAA URL | `https://public-cloud-catalyst-qrnm7uet.authentication.eu10.hana.ondemand.com` |
 | Scope | `sap-cra!t805220.Reviewer` |
 | Role collection | `SAPCodeReviewer_Reviewer` |
-| App image | `ghcr.io/chaitanyacgk55/sap-cra:v1` |
-| Approuter image | `ghcr.io/chaitanyacgk55/sap-cra-approuter:v1` |
+| Registry (push, in-cluster) | `dockerregistry.docker-registry.svc.cluster.local:5000` |
+| Registry (pull, node port) | `localhost:32137` (cluster-specific) |
+| App image | `localhost:32137/sap-cra:v1` |
+| Approuter image | `localhost:32137/sap-cra-approuter:v1` |
