@@ -42,6 +42,21 @@ spec:
               value: "5757"
             - name: NODE_ENV
               value: "production"
+            # s4pc governance brain (MCP). Credentials come from the `brain-access`
+            # Secret (created by the brain team in this namespace). Optional: if the
+            # Secret/keys are absent the app runs normally and skips the brain.
+            - name: BRAIN_MCP_URL
+              valueFrom:
+                secretKeyRef:
+                  name: brain-access
+                  key: BRAIN_MCP_URL
+                  optional: true
+            - name: BRAIN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: brain-access
+                  key: BRAIN_API_KEY
+                  optional: true
           volumeMounts:
             - name: data
               mountPath: /app/uploads

@@ -19,6 +19,8 @@
 
 require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
 const { invokeClaude } = require('./aicore-client');
+const brain = require('./brain-client');
+const { runBrainPrepass, runFdBrainEnrichment } = require('./brain-prepass');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -152,7 +154,7 @@ const FD_ART_UI_TRADEOFF = `UI EFFORT vs COST TRADE-OFF (weigh this in EVERY UI-
 - Freestyle SAPUI5 / apps on SAP BTP (Side-by-Side): far more flexible and usually faster to build for dynamic/interactive UX and custom controls, BUT carries a real COMMERCIAL COST — BTP runtime (Cloud Foundry / Kyma), service plans, HTML5 app hosting / SAP Build Work Zone, plus any SAP AI Units — and its own lifecycle / DevOps overhead. Often the pragmatic fit for (c).
 - DECISION RULE: balance (1) UI complexity & feasibility and the RAP build effort it implies against (2) the BTP commercial cost. If FE-on-RAP fits with reasonable effort, prefer it and note the zero incremental runtime cost. If the UI is dynamic/complex enough that RAP effort becomes disproportionate or infeasible, recommend Developer + BTP and STATE the trade-off explicitly: BTP cost is accepted to gain feasibility / better UX / lower build effort. Always make the cost-vs-effort reasoning visible in the recommendation.`;
 
-function buildFdAnalysisPrompt(fdText) {
+function buildFdAnalysisPrompt(fdText, brainContext = '') {
   return `You are an SAP S/4HANA Public Cloud Solution Architect. Analyze the provided Functional Design and evaluate exactly 6 approaches.
 
 CRITICAL S/4HANA PUBLIC CLOUD RULES (apply to ALL approaches):
@@ -174,7 +176,7 @@ ${FD_ART_REFS}
 ${FD_ART_UI_HOSTING}
 
 ${FD_ART_UI_TRADEOFF}
-
+${brainContext}
 Map the 6 approaches to this model: "keyuser" = Key User Extensibility; "developer" = Developer Extensibility (RAP); "sidebyside" = Side-by-Side on BTP (populate "tools" ONLY from the BTP services list above); "customisation" = standard config only; the two mixed approaches combine the pillars. For any approach that uses BTP, its "tools" must be exact service names from the list above.
 Additionally, in "recommendation_reason" you MUST state the result of the Standard-First & AI-First evaluation: whether a standard SAP capability or a standard SAP AI service (name it) could meet the requirement, and if so why it is preferred over custom development — or why custom development is nonetheless required.
 
@@ -231,7 +233,17 @@ function extractJsonObject(text) {
 async function runFdAnalysis(fdText, project) {
   if (!fdText || !fdText.trim()) return null;
 
-  const prompt = buildFdAnalysisPrompt(fdText);
+  // Optional: ground the approach evaluation in the governance brain (extensibility
+  // advisor + scope items + similar deliveries). Best-effort — '' if unavailable.
+  let brainContext = '';
+  try {
+    brainContext = await runFdBrainEnrichment(fdText);
+    if (brainContext) console.log(`[fd-analysis][brain] enrichment injected (${brainContext.length} chars)`);
+  } catch (e) {
+    console.warn(`[fd-analysis][brain] enrichment failed (continuing): ${e.message}`);
+  }
+
+  const prompt = buildFdAnalysisPrompt(fdText, brainContext);
   console.log(`[fd-analysis] calling AI Core for project="${project}" (isolated from code review)`);
 
   let responseText;
@@ -792,6 +804,20 @@ async function handleReview(req, res) {
       console.warn(`[review] WARNING: project is very large (~${approxTokens} tokens). May exceed model context.`);
     }
 
+    // ─── Governance-brain pre-pass (deterministic grounding) ────────────────
+    // Before asking the model to review, verify SAP objects + lint ABAP against
+    // the s4pc clean-core brain, and inline the results as authoritative facts.
+    // Best-effort: any failure leaves brainBlock empty and the review proceeds.
+    let brainBlock = '';
+    try {
+      const bp = await runBrainPrepass(files);
+      brainBlock = bp.block || '';
+      if (brainBlock) console.log(`[review][brain] facts injected — ${bp.stats}`);
+      else console.log(`[review][brain] no facts injected (${bp.skipped || 'n/a'})`);
+    } catch (e) {
+      console.warn(`[review][brain] pre-pass failed (continuing without brain): ${e.message}`);
+    }
+
     // Build the user message. The agent's system prompt (loaded from
     // sap-code-reviewer.md) handles HOW to review; the user message supplies
     // WHAT to review plus the one critical behavioral override: no filesystem
@@ -806,6 +832,7 @@ async function handleReview(req, res) {
         ? `===== FINDINGS SCHEMA (follow this shape exactly) =====\n${schemaSample}\n===== END SCHEMA =====\n\n`
         : '') +
       suggestionsBlock +
+      brainBlock +
       `\n===== SOURCE FILES (${files.length} files, ${totalChars} chars) =====\n` +
       files.map(f => `### File: ${f.relativePath}\n\`\`\`\n${f.content}\n\`\`\`\n`).join('\n') +
       `\n===== END SOURCE FILES =====\n\n` +
@@ -872,6 +899,7 @@ async function handleReview(req, res) {
     // Stamp provenance + merge FD analysis result.
     findings._sourceHash = sourceHash;
     findings._backend    = 'aicore';
+    findings._brainUsed  = Boolean(brainBlock);
     findings._reviewedAt = findings.reviewedAt || new Date().toISOString();
     if (fdAnalysisResult && typeof fdAnalysisResult.recommended === 'string' && fdAnalysisResult.recommended.trim()) {
       findings.suggestedApproach = fdAnalysisResult.recommended.trim();
@@ -998,12 +1026,18 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/api/health') {
     const required = ['AICORE_CLIENT_ID', 'AICORE_CLIENT_SECRET', 'AICORE_AUTH_URL', 'AICORE_BASE_URL', 'AICORE_DEPLOYMENT_ID'];
     const missing = required.filter(k => !process.env[k]);
+    // Optional live brain probe: /api/health?brain=1 tries an MCP initialize.
+    let brainStatus = { configured: brain.isBrainEnabled() };
+    if (url.searchParams.get('brain') === '1' && brain.isBrainEnabled()) {
+      brainStatus = { configured: true, ...(await brain.ping()) };
+    }
     return sendJson(res, 200, {
       ok: missing.length === 0,
       aiCoreConfigured: missing.length === 0,
       aiCoreMissing: missing,
       aiCoreDeployment: process.env.AICORE_DEPLOYMENT_ID || null,
       aiCoreResourceGroup: process.env.AICORE_RESOURCE_GROUP || 'default',
+      brain: brainStatus,
       platform: process.platform,
       cwd: ROOT,
       agentFile: fs.existsSync(path.join(ROOT, '.claude/agents/sap-code-reviewer.md')),

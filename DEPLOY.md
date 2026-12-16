@@ -158,6 +158,42 @@ kubectl create secret generic sap-cra-secrets --namespace sap-cra --from-env-fil
 
 ---
 
+## 3b. Governance brain grounding (optional)
+
+The reviewer can ground its findings in the organization's **S/4HANA Public Cloud
+clean-core governance brain** — an MCP server (`s4pc-mcp`) in the `s4pc` namespace.
+Before calling AI Core, the app runs a deterministic pre-pass:
+
+- **ABAP / RAP** → `abap_cloud_lint` + `check_object_release_state` on referenced objects
+- **UI5 / CAP** → `search_released_apis` on referenced S/4HANA OData APIs
+
+The verified facts are injected into the review prompt, so release-state / deprecated-API
+findings become **CONFIRMED** instead of guessed. See
+[scripts/brain-client.js](scripts/brain-client.js) + [scripts/brain-prepass.js](scripts/brain-prepass.js).
+
+**Credentials** come from a `brain-access` Secret in `sap-cra` (created by the brain team)
+with keys `BRAIN_MCP_URL` and `BRAIN_API_KEY`. [deployment.yaml](k8s/deployment.yaml) wires
+them in with `optional: true` — **if the Secret is absent, the app runs normally and skips
+the brain** (logs `brain-not-configured`). It is a pure enhancement, never a hard dependency.
+
+> **Auth header gotcha:** in-cluster the brain is called with the API key in the
+> **`x-api-key`** header, NOT `Authorization: Bearer`. The `s4pc` Istio mesh reserves the
+> `Authorization` header for JWT validation, so a bearer key is rejected with
+> *"Jwt is not in the form of Header.Payload.Signature"*. The client defaults to
+> `x-api-key` (overridable via `BRAIN_AUTH_HEADER` / `BRAIN_AUTH_PREFIX`).
+
+Verify it from inside the pod:
+
+```powershell
+kubectl exec -n sap-cra deploy/sap-cra -c server -- node -e "fetch('http://localhost:5757/api/health?brain=1').then(r=>r.json()).then(j=>console.log(JSON.stringify(j.brain)))"
+# expect: {"configured":true,"ok":true,"sessionId":"..."}
+```
+
+At review time the pod logs `[review][brain] facts injected — lint=…, objects=…, apis=…`,
+and the findings JSON carries `_brainUsed: true`.
+
+---
+
 ## 4. Assign the Role Collection
 
 The `SAPCodeReviewer_Reviewer` role collection is created with the XSUAA instance
@@ -241,6 +277,8 @@ Steps in Work Zone **Site Manager**:
 | **403 after a successful login** | User lacks `SAPCodeReviewer_Reviewer` | Assign it (§4); re-login in a fresh window |
 | Empty Work Zone launchpad | App/Group/Space not all in the user's Role | Add all three to `Everyone`; Page has a section with the group; **publish** |
 | `POST /api/review` → **504** | A review runs minutes; proxy ~15s default | Already fixed — APIRule `timeout: 900` + Approuter destination `"timeout":900000` |
+| Brain call → **401 "Jwt is not in the form of Header.Payload.Signature"** | `s4pc` Istio mesh validates the `Authorization` header as a JWT; an opaque API key fails | Send the key in **`x-api-key`** instead (client default). `Authorization: Bearer` only works via port-forward (bypasses the mesh) |
+| Logs show `brain-not-configured` / `no-sap-objects` | `brain-access` Secret absent, or the project has no ABAP objects / SAP OData API refs | Expected & safe — the review proceeds without the brain. Add the Secret, or review a project that references SAP objects/APIs |
 
 ---
 

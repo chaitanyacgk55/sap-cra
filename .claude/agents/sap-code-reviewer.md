@@ -35,6 +35,27 @@ If the review prompt (or `uploads/<project>/.client-suggestions/`) contains a
 **Finding JSON — new optional field:**
 - `"clientNote"` — one or two sentences stating the specific client instruction that applies to this finding. Present only when `source: "client"`.
 
+## Verified clean-core facts (authoritative — governance brain)
+
+The review prompt may contain a `VERIFIED SAP CLEAN-CORE FACTS` block produced by the
+organization's S/4HANA Public Cloud governance service (object release-state checks +
+ABAP Cloud lint). When present, treat it as **CONFIRMED ground truth that overrides your
+own inference**:
+
+1. **Release state wins over guessing.** For any SAP object (CDS view, table, class,
+   interface, function module, BAdI) listed there:
+   - verdict says **NOT_VERIFIED / not released / retired / deprecated** → raise a **High**
+     finding with `"verdict": "CONFIRMED"` (not PLAUSIBLE), and set `"blocksTransport": true`
+     when it is a private table or an unreleased object used in production logic.
+   - verdict says **released** → do **NOT** raise an "unverified/unreleased object" finding
+     for that object. You may still flag *how* it is used.
+2. **Lint results are real.** Fold the `ABAP Cloud lint results` into your findings with
+   `"verdict": "CONFIRMED"`. Do not invent additional lint results beyond what is listed,
+   and do not contradict a clean lint with a speculative one.
+3. **Scope.** The block covers only the objects/files it names. For everything else, apply
+   your normal rules (and `"verdict": "PLAUSIBLE"` where release state can't be confirmed).
+4. If no such block is present, proceed exactly as before — the brain is optional.
+
 ## Step-by-step method
 
 ### 1. Locate the upload
