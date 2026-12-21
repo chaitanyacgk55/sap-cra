@@ -194,6 +194,74 @@ and the findings JSON carries `_brainUsed: true`.
 
 ---
 
+## 3c. Review-audit logging to a shared HDI container (optional)
+
+Each completed review is logged as a structured row (project, technologies, finding
+counts, suggested approach, reviewer identity) into a **shared SAP HANA Cloud HDI
+container** named **`growActive-tools-hdi`**. The container is intended to be COMMON
+across future growActive tools — each tool deploys its own tables into it.
+
+### Where things live (central-namespace model)
+
+| Object | Namespace | Why |
+|---|---|---|
+| `ServiceInstance` + `ServiceBinding` `growactive-tools-hdi` | **`s4pc`** (central commons) | shared across tools; alongside the governance brain |
+| Generated binding **Secret** `growactive-tools-hdi-binding` | **`s4pc`** | BTP writes the secret into the binding's namespace |
+| **Copied** Secret `growactive-tools-hdi-binding` | **`sap-cra`** | the app + deploy Job mount it; a pod can only mount a Secret from its own namespace |
+| `REVIEW_AUDIT` table + hdi-deploy Job | **`sap-cra`** | deploy Job runs next to the Kyma registry pull secret; connects to HANA over the network |
+
+> **Why a copy?** A BTP `ServiceBinding` can only bind an instance in its own
+> namespace, and the credentials Secret lands there too. So the instance lives
+> centrally in `s4pc`, and the Secret is manually replicated into each consuming
+> namespace. See [k8s/hana.yaml](k8s/hana.yaml) (NOT part of `kubectl apply -k .`).
+
+### Prerequisites
+
+- SAP HANA Cloud instance **running** in the subaccount, **mapped to the `s4pc`
+  namespace** (HANA Cloud Central → instance → **Manage Configuration → Instance
+  Mapping** → add the Kyma cluster ID + namespace `s4pc`). Without the mapping the
+  instance fails with *"There is no database available … in namespace 's4pc'"*.
+- `hdi-shared` plan entitled to the subaccount.
+
+### Deploy steps
+
+```powershell
+# 1. Create the shared HDI instance + binding in the CENTRAL s4pc namespace
+kubectl apply -f k8s/hana.yaml
+kubectl get serviceinstance growactive-tools-hdi        -n s4pc -w   # READY true / Provisioned
+kubectl get servicebinding  growactive-tools-hdi-binding -n s4pc     # READY true
+
+# 2. Copy the generated binding Secret from s4pc -> sap-cra (needs jq)
+kubectl get secret growactive-tools-hdi-binding -n s4pc -o json `
+  | jq 'del(.metadata.namespace,.metadata.ownerReferences,.metadata.resourceVersion,.metadata.uid,.metadata.creationTimestamp,.metadata.managedFields,.metadata.annotations)' `
+  | kubectl apply -n sap-cra -f -
+kubectl get secret growactive-tools-hdi-binding -n sap-cra           # 8 keys incl. `credentials`
+
+# 3. Build the deployer image (Kaniko, from GitHub) then deploy the REVIEW_AUDIT table
+kubectl apply -f k8s/build/kaniko-db.yaml
+kubectl -n sap-cra wait --for=condition=complete job/kaniko-build-db --timeout=10m
+kubectl -n sap-cra delete job sap-cra-hdi-deploy --ignore-not-found
+kubectl apply -f k8s/hdi-deploy-job.yaml
+kubectl -n sap-cra wait --for=condition=complete job/sap-cra-hdi-deploy --timeout=10m
+kubectl -n sap-cra logs job/sap-cra-hdi-deploy
+```
+
+The app ([deployment.yaml](k8s/deployment.yaml)) reads `HANA_CREDENTIALS` from the copied
+Secret with `optional: true` — **if the Secret is absent the app runs normally and skips
+audit logging** ([scripts/hana-logger.js](scripts/hana-logger.js) logs best-effort, never
+blocks a review). It is a pure enhancement, never a hard dependency.
+
+Verify logging:
+
+```powershell
+kubectl exec -n sap-cra deploy/sap-cra -c server -- node -e "fetch('http://localhost:5757/api/health').then(r=>r.json()).then(j=>console.log(JSON.stringify(j.hana)))"
+# expect: {"configured":true}
+```
+
+After a review, the pod logs `[review][audit] logged` and a row appears in `REVIEW_AUDIT`.
+
+---
+
 ## 4. Assign the Role Collection
 
 The `SAPCodeReviewer_Reviewer` role collection is created with the XSUAA instance

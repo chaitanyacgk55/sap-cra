@@ -1,0 +1,60 @@
+# In-cluster build of the DB DEPLOYER image with Kaniko (no Docker daemon). Build
+# context = the db/ subfolder of the public GitHub repo; image pushed to Kyma's
+# internal Docker Registry. The resulting image is run once by k8s/hdi-deploy-job.yaml.
+#
+#   kubectl apply -f k8s/build/kaniko-db.yaml
+#   kubectl -n sap-cra wait --for=condition=complete job/kaniko-build-db --timeout=15m
+#   kubectl -n sap-cra logs job/kaniko-build-db -f
+#
+# Re-run after changing db/ (a Job is immutable):
+#   kubectl -n sap-cra delete job kaniko-build-db --ignore-not-found
+#   kubectl apply -f k8s/build/kaniko-db.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kaniko-build-db
+  namespace: sap-cra
+spec:
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      volumes:
+        - name: dockerconfig
+          emptyDir: {}
+      initContainers:
+        - name: docker-config
+          image: busybox:1.36
+          command: ["sh", "-c"]
+          args:
+            - |
+              AUTH=$(printf '%s:%s' "$REG_USER" "$REG_PASS" | base64 | tr -d '\n')
+              cat > /kaniko/.docker/config.json <<EOF
+              {"auths":{"$PUSH_ADDR":{"auth":"$AUTH"}}}
+              EOF
+          env:
+            - name: PUSH_ADDR
+              value: "dockerregistry.docker-registry.svc.cluster.local:5000"
+            - name: REG_USER
+              valueFrom: { secretKeyRef: { name: dockerregistry-config, key: username } }
+            - name: REG_PASS
+              valueFrom: { secretKeyRef: { name: dockerregistry-config, key: password } }
+          volumeMounts:
+            - { name: dockerconfig, mountPath: /kaniko/.docker }
+      containers:
+        - name: kaniko
+          image: gcr.io/kaniko-project/executor:v1.23.2
+          args:
+            # Public repo -> no git credentials. Build context = the db/ subfolder.
+            - --context=git://github.com/chaitanyacgk55/sap-cra.git#refs/heads/btp-deploy
+            - --context-sub-path=db
+            - --dockerfile=Dockerfile
+            - --destination=dockerregistry.docker-registry.svc.cluster.local:5000/sap-cra-db:v1
+            - --insecure
+            - --skip-tls-verify
+          volumeMounts:
+            - { name: dockerconfig, mountPath: /kaniko/.docker }
+          resources:
+            requests: { cpu: "500m", memory: "1Gi" }
+            limits: { cpu: "2", memory: "4Gi" }

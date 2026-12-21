@@ -1,0 +1,51 @@
+# Shared HDI container (SAP HANA Cloud) for the "growActive" tool suite, via the
+# BTP service operator — same mechanism as xsuaa.yaml. The `hana` / `hdi-shared`
+# plan carves an isolated schema (HDI container) out of the subaccount's running
+# SAP HANA Cloud instance. This container is intended to be COMMON across multiple
+# growActive tools going forward; each tool deploys its own tables into it and
+# binds to it for runtime access. The SAP Code Reviewer's REVIEW_AUDIT table is
+# deployed by k8s/hdi-deploy-job.yaml.
+#
+# CENTRAL NAMESPACE (s4pc): the instance + binding live in the central `s4pc`
+# commons namespace (alongside the governance brain), NOT in sap-cra. A BTP
+# ServiceBinding can only bind an instance in its OWN namespace and the generated
+# credentials Secret lands in that namespace — so the secret is created in `s4pc`.
+# Consumers in sap-cra (the app + the hdi-deploy Job) mount a MANUALLY COPIED
+# replica of that secret. This file is therefore NOT part of `kubectl apply -k .`
+# (that targets sap-cra); apply it on its own:
+#
+#   kubectl apply -f k8s/hana.yaml
+#   # then copy the generated secret into sap-cra (see DEPLOY.md / below):
+#   kubectl get secret growactive-tools-hdi-binding -n s4pc -o json \
+#     | jq 'del(.metadata.namespace,.metadata.ownerReferences,.metadata.resourceVersion,.metadata.uid,.metadata.creationTimestamp,.metadata.managedFields)' \
+#     | kubectl apply -n sap-cra -f -
+#
+# NOTE ON NAMES: Kubernetes object names must be lowercase (RFC-1123), so the
+# resource is `growactive-tools-hdi`; `spec.externalName` sets the display name in
+# BTP / Service Manager to the exact `growActive-tools-hdi`.
+apiVersion: services.cloud.sap.com/v1
+kind: ServiceInstance
+metadata:
+  name: growactive-tools-hdi
+  namespace: s4pc
+spec:
+  serviceOfferingName: hana
+  servicePlanName: hdi-shared
+  externalName: growActive-tools-hdi
+  # If the subaccount has MORE THAN ONE SAP HANA Cloud instance, pin the target by
+  # uncommenting and setting its GUID (HANA Cloud Central → instance → "Instance ID"):
+  # parameters:
+  #   database_id: "<hana-cloud-instance-guid>"
+---
+apiVersion: services.cloud.sap.com/v1
+kind: ServiceBinding
+metadata:
+  name: growactive-tools-hdi-binding
+  namespace: s4pc
+spec:
+  serviceInstanceName: growactive-tools-hdi
+  secretName: growactive-tools-hdi-binding
+  # Store the whole credentials object as ONE JSON string under the key
+  # `credentials`, so both the app (HANA_CREDENTIALS env) and the hdi-deploy Job
+  # (VCAP_SERVICES) can consume it without guessing individual key names.
+  secretKey: credentials

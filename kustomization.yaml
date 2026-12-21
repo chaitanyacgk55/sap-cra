@@ -18,6 +18,11 @@ namespace: sap-cra
 resources:
   - k8s/namespace.yaml
   - k8s/xsuaa.yaml
+  # NOTE: k8s/hana.yaml is intentionally NOT listed here. The shared HDI instance
+  # + binding live in the central `s4pc` namespace, but this kustomization pins
+  # `namespace: sap-cra` onto every resource it manages — which would wrongly force
+  # the HDI objects into sap-cra. Apply it separately: `kubectl apply -f k8s/hana.yaml`,
+  # then copy the generated binding Secret into sap-cra (see DEPLOY.md).
   - k8s/pvc.yaml
   - k8s/deployment.yaml
   - k8s/service.yaml

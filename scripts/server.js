@@ -21,6 +21,7 @@ require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') }
 const { invokeClaude } = require('./aicore-client');
 const brain = require('./brain-client');
 const { runBrainPrepass, runFdBrainEnrichment } = require('./brain-prepass');
+const hanaLogger = require('./hana-logger');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -467,6 +468,25 @@ const MIME = {
 
 function sanitizeProject(name) {
   return String(name || '').trim().replace(/\s+/g, '-').replace(/[^a-zA-Z0-9._-]/g, '');
+}
+
+// Identify the logged-in reviewer for audit logging. The approuter forwards the
+// XSUAA token (forwardAuthToken), so decode the JWT payload for the user; fall
+// back to a forwarded-user header if one is present. Best-effort — null if absent
+// or unparseable. No signature check needed: auth already happened at the approuter.
+function extractReviewer(req) {
+  const hdr = req.headers['x-forwarded-user'] || req.headers['x-cf-username'];
+  if (hdr) return String(hdr).slice(0, 256);
+  const auth = req.headers['authorization'] || req.headers['Authorization'] || '';
+  const m = /^Bearer\s+(.+)$/i.exec(auth);
+  if (!m) return null;
+  const parts = m[1].split('.');
+  if (parts.length < 2) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    const who = payload.email || payload.user_name || payload.given_name || payload.sub || null;
+    return who ? String(who).slice(0, 256) : null;
+  } catch { return null; }
 }
 
 function sendJson(res, status, body) {
@@ -952,6 +972,28 @@ async function handleReview(req, res) {
   const fdCount = fs.existsSync(fdDir) ? fs.readdirSync(fdDir).filter(n => /\.(docx?|DOCX?)$/.test(n)).length : 0;
   const csCount = fs.existsSync(csDir) ? fs.readdirSync(csDir).filter(n => /\.(txt|xlsx)$/i.test(n)).length : 0;
 
+  // Audit log to the HDI container (best-effort, non-blocking — never delays or
+  // fails the review response). Reviewer is captured only if the approuter forwards
+  // it; otherwise null. Fire-and-forget.
+  if (hanaLogger.isEnabled()) {
+    const sev = (findings && findings.summary) || {};
+    hanaLogger.logReview({
+      reviewedAt: findings && (findings.reviewedAt || findings._reviewedAt),
+      project,
+      technologies: findings && findings.technologies,
+      total: list.length,
+      high: sev.high, medium: sev.medium, low: sev.low,
+      blocksTransport,
+      suggestedApproach: findings && findings.suggestedApproach,
+      brainUsed: Boolean(findings && findings._brainUsed),
+      cached: cacheHit,
+      sourceHash,
+      reviewer: extractReviewer(req),
+    })
+      .then(r => console.log(`[review][audit] ${r.ok ? 'row written' : 'skipped: ' + (r.skipped || r.error)}`))
+      .catch(e => console.warn('[review][audit] unexpected:', e.message));
+  }
+
   return sendJson(res, 200, {
     ok: true,
     project,
@@ -1038,6 +1080,7 @@ const server = http.createServer(async (req, res) => {
       aiCoreDeployment: process.env.AICORE_DEPLOYMENT_ID || null,
       aiCoreResourceGroup: process.env.AICORE_RESOURCE_GROUP || 'default',
       brain: brainStatus,
+      hana: { configured: hanaLogger.isEnabled() },
       platform: process.platform,
       cwd: ROOT,
       agentFile: fs.existsSync(path.join(ROOT, '.claude/agents/sap-code-reviewer.md')),

@@ -1,0 +1,50 @@
+# One-off Job that deploys the HDI container content (REVIEW_AUDIT table) into the
+# bound HDI container. The HDI instance + binding live in the central `s4pc`
+# namespace, but this Job runs in `sap-cra` and reads the `growactive-tools-hdi-binding`
+# Secret that was COPIED from s4pc into sap-cra (see k8s/hana.yaml / DEPLOY.md).
+# Running here keeps it next to the Kyma registry pull secret (dockerregistry-config).
+# Run it AFTER the replicated binding Secret exists in sap-cra and the deployer image
+# is built (kaniko-db). Re-run whenever db/ changes — a Job is immutable, so delete + re-apply:
+#
+#   kubectl -n sap-cra delete job sap-cra-hdi-deploy --ignore-not-found
+#   kubectl apply -f k8s/hdi-deploy-job.yaml
+#   kubectl -n sap-cra wait --for=condition=complete job/sap-cra-hdi-deploy --timeout=10m
+#   kubectl -n sap-cra logs job/sap-cra-hdi-deploy -f
+#
+# @sap/hdi-deploy finds the bound HDI service in VCAP_SERVICES and uses the
+# container's design-time user (hdi_user/hdi_password from the binding) to deploy.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sap-cra-hdi-deploy
+  namespace: sap-cra
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      imagePullSecrets:
+        - name: dockerregistry-config
+      containers:
+        - name: hdi-deploy
+          image: localhost:32137/sap-cra-db:v1
+          imagePullPolicy: Always
+          command: ["sh", "-c"]
+          args:
+            # Build VCAP_SERVICES from the single-JSON `credentials` key of the
+            # binding Secret (single-quoted literals + the expanded $CREDS keep the
+            # embedded JSON quotes intact), then deploy from the clean content root.
+            - |
+              export VCAP_SERVICES='{"hana":[{"name":"growActive-tools-hdi","label":"hana","tags":["hana","hdi-shared"],"credentials":'"$HANA_CREDENTIALS"'}]}'
+              cd /app/src
+              exec node /app/node_modules/@sap/hdi-deploy/deploy.js
+          env:
+            - name: HANA_CREDENTIALS
+              valueFrom:
+                secretKeyRef:
+                  name: growactive-tools-hdi-binding
+                  key: credentials
+          resources:
+            requests: { cpu: "100m", memory: "256Mi" }
+            limits: { cpu: "1", memory: "1Gi" }

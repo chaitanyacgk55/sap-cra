@@ -57,6 +57,15 @@ spec:
                   name: brain-access
                   key: BRAIN_API_KEY
                   optional: true
+            # HDI container (SAP HANA Cloud) for review-audit logging. The whole
+            # credentials object arrives as one JSON string (binding secretKey:
+            # credentials). Optional: absent -> the app skips audit logging.
+            - name: HANA_CREDENTIALS
+              valueFrom:
+                secretKeyRef:
+                  name: growactive-tools-hdi-binding
+                  key: credentials
+                  optional: true
           volumeMounts:
             - name: data
               mountPath: /app/uploads
