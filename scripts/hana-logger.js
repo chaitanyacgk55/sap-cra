@@ -41,6 +41,15 @@ function str(v, max) {
   const s = String(v);
   return s.length > max ? s.slice(0, max) : s;
 }
+// The `hdb` driver rejects a JS Date for a TIMESTAMP parameter ("Wrong input for
+// TIMESTAMP type"). Bind it as a 'YYYY-MM-DD HH:MM:SS.mmm' UTC string instead.
+function tsStr(v) {
+  const d = v ? new Date(v) : new Date();
+  if (isNaN(d.getTime())) return null;
+  const p = (n, w) => String(n).padStart(w || 2, '0');
+  return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate()) + ' ' +
+         p(d.getUTCHours()) + ':' + p(d.getUTCMinutes()) + ':' + p(d.getUTCSeconds()) + '.' + p(d.getUTCMilliseconds(), 3);
+}
 function int(v) {
   const n = Number(v);
   return Number.isFinite(n) ? Math.trunc(n) : 0;
@@ -82,7 +91,7 @@ function logReview(rec) {
       const sql = `INSERT INTO ${table} (${COLS.map(c => `"${c}"`).join(',')}) ` +
                   `VALUES (${COLS.map(() => '?').join(',')})`;
       const params = [
-        rec.reviewedAt ? new Date(rec.reviewedAt) : new Date(),
+        tsStr(rec.reviewedAt),
         str(rec.project, 128),
         str((rec.technologies || []).join(','), 256),
         int(rec.total),
