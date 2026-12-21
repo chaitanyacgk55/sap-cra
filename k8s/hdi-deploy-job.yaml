@@ -22,6 +22,12 @@ spec:
   backoffLimit: 2
   ttlSecondsAfterFinished: 3600
   template:
+    metadata:
+      annotations:
+        # A one-off Job must NOT get an Istio sidecar: the sidecar keeps running
+        # after hdi-deploy exits, so the pod never reaches Completed and
+        # `wait --for=condition=complete` would hang (pod shows 1/2 forever).
+        sidecar.istio.io/inject: "false"
     spec:
       restartPolicy: Never
       imagePullSecrets:

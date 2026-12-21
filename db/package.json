@@ -4,7 +4,8 @@
   "description": "HDI container content (REVIEW_AUDIT table) for SAP Code Reviewer audit logging",
   "private": true,
   "dependencies": {
-    "@sap/hdi-deploy": "^5.3.0"
+    "@sap/hdi-deploy": "^5.3.0",
+    "hdb": "^0.19.9"
   },
   "scripts": {
     "start": "node node_modules/@sap/hdi-deploy/deploy.js"
