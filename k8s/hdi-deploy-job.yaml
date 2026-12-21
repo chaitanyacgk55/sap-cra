@@ -40,10 +40,15 @@ spec:
           args:
             # Build VCAP_SERVICES from the single-JSON `credentials` key of the
             # binding Secret (single-quoted literals + the expanded $CREDS keep the
-            # embedded JSON quotes intact), then deploy from the clean content root.
+            # embedded JSON quotes intact), then deploy.
+            #
+            # Run from the MODULE ROOT (/app), NOT /app/src: @sap/hdi-deploy deploys
+            # the `src/` subfolder of its working dir and IGNORES files sitting
+            # directly in that dir. Running from /app/src made it look for
+            # /app/src/src (empty) -> "0 files collected" and nothing deployed.
             - |
               export VCAP_SERVICES='{"hana":[{"name":"growActive-tools-hdi","label":"hana","tags":["hana","hdi-shared"],"credentials":'"$HANA_CREDENTIALS"'}]}'
-              cd /app/src
+              cd /app
               exec node /app/node_modules/@sap/hdi-deploy/deploy.js
           env:
             - name: HANA_CREDENTIALS
@@ -51,6 +56,10 @@ spec:
                 secretKeyRef:
                   name: growactive-tools-hdi-binding
                   key: credentials
+            # Exit after deploying instead of staying alive (otherwise the Job
+            # never reaches Completed and `wait --for=condition=complete` hangs).
+            - name: EXIT
+              value: "1"
           resources:
             requests: { cpu: "100m", memory: "256Mi" }
             limits: { cpu: "1", memory: "1Gi" }

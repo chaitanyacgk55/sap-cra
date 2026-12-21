@@ -13,7 +13,9 @@ RUN npm install --omit=dev && npm cache clean --force
 # HDI content: src/ (.hdiconfig, .hdinamespace, *.hdbtable). Dotfiles included.
 COPY . ./
 
-# Deploy from the clean content root (src/ holds ONLY .hdiconfig/.hdinamespace/
-# *.hdbtable), so the deployer never trips over package.json/Dockerfile. The
-# hdi-deploy-job overrides this to first build VCAP_SERVICES from the binding.
-CMD ["sh", "-c", "cd /app/src && exec node /app/node_modules/@sap/hdi-deploy/deploy.js"]
+# Run from the MODULE ROOT (/app): @sap/hdi-deploy deploys the `src/` subfolder
+# and ignores files directly in the working dir — so package.json/Dockerfile at
+# /app are harmless, while src/ (.hdiconfig/.hdinamespace/*.hdbtable) is deployed.
+# (Running from /app/src makes it look for /app/src/src and deploy nothing.)
+# The hdi-deploy-job overrides this to first build VCAP_SERVICES from the binding.
+CMD ["sh", "-c", "cd /app && exec node /app/node_modules/@sap/hdi-deploy/deploy.js"]
