@@ -21,6 +21,7 @@ require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') }
 const { invokeClaude } = require('./aicore-client');
 const brain = require('./brain-client');
 const { runBrainPrepass, runFdBrainEnrichment } = require('./brain-prepass');
+const malware = require('./malware-client');
 const hanaLogger = require('./hana-logger');
 const http = require('http');
 const fs = require('fs');
@@ -550,6 +551,58 @@ function runProcess(cmd, args, opts = {}) {
   });
 }
 
+// Buffer the request body, scan it for malware, and only write it to disk if clean.
+// Replaces the old "req.pipe(writeStream)" so infected files NEVER touch disk.
+//   - malware detected      -> 422, file rejected (not stored)
+//   - scan error/unreachable -> fail-closed by default (503, rejected); set
+//                               MALWARE_SCAN_REQUIRED=false to fail-open (store + warn)
+//   - scanning disabled      -> stored as before (no scanner configured)
+function receiveScanAndStore(req, res, target, publicPath) {
+  const chunks = [];
+  let size = 0;
+  let aborted = false;
+  const MAX = Number(process.env.UPLOAD_MAX_BYTES || 100 * 1024 * 1024); // 100 MB hard cap
+  req.on('data', (c) => {
+    size += c.length;
+    if (size > MAX) { aborted = true; try { req.destroy(); } catch {} }
+    else chunks.push(c);
+  });
+  req.on('error', () => { aborted = true; });
+  req.on('end', async () => {
+    if (aborted) return sendJson(res, 413, { ok: false, error: 'file too large' });
+    const buf = Buffer.concat(chunks);
+
+    if (malware.isEnabled()) {
+      const r = await malware.scanBuffer(buf, path.basename(target));
+      if (r.ok && r.malwareDetected) {
+        console.warn(`[upload][malware] BLOCKED ${publicPath}: ${r.finding || 'threat detected'}`);
+        return sendJson(res, 422, {
+          ok: false, malware: true,
+          error: `Malware detected (${r.finding || 'threat'}). Upload rejected.`,
+        });
+      }
+      if (!r.ok) {
+        const failClosed = process.env.MALWARE_SCAN_REQUIRED !== 'false';
+        console.warn(`[upload][malware] scan error for ${publicPath}: ${r.error} (failClosed=${failClosed})`);
+        if (failClosed) {
+          return sendJson(res, 503, {
+            ok: false,
+            error: 'Malware scan unavailable — upload rejected (fail-closed): ' + r.error,
+          });
+        }
+        // fail-open: fall through and store, but flag it in the log
+        console.warn(`[upload][malware] storing UNSCANNED (fail-open): ${publicPath}`);
+      } else {
+        console.log(`[upload][malware] clean (${r.scanSize ?? buf.length}B): ${publicPath}`);
+      }
+    }
+
+    try { fs.writeFileSync(target, buf); }
+    catch (e) { return sendJson(res, 500, { ok: false, error: 'write failed: ' + e.message }); }
+    sendJson(res, 200, { ok: true, path: publicPath });
+  });
+}
+
 // PUT /api/upload-suggestions/<project>/<filename>
 async function handleUploadSuggestions(req, res, url) {
   const parts = url.pathname.replace(/^\/api\/upload-suggestions\//, '').split('/').filter(Boolean);
@@ -568,11 +621,7 @@ async function handleUploadSuggestions(req, res, url) {
   catch (e) { return sendJson(res, 500, { ok: false, error: 'mkdir failed: ' + e.message }); }
   const target = path.join(dir, filename);
   if (!target.startsWith(dir + path.sep)) return sendJson(res, 400, { ok: false, error: 'path escapes directory' });
-  const ws = fs.createWriteStream(target);
-  req.pipe(ws);
-  ws.on('finish', () => sendJson(res, 200, { ok: true, path: `uploads/${project}/${CLIENT_SUGGESTIONS_DIR}/${filename}` }));
-  ws.on('error', () => { try { res.destroy(); } catch {} });
-  req.on('error', () => { try { ws.destroy(); } catch {} });
+  return receiveScanAndStore(req, res, target, `uploads/${project}/${CLIENT_SUGGESTIONS_DIR}/${filename}`);
 }
 
 // PUT /api/upload-fd/<project>/<filename>
@@ -593,11 +642,7 @@ async function handleUploadFd(req, res, url) {
   catch (e) { return sendJson(res, 500, { ok: false, error: 'mkdir failed: ' + e.message }); }
   const target = path.join(dir, filename);
   if (!target.startsWith(dir + path.sep)) return sendJson(res, 400, { ok: false, error: 'path escapes directory' });
-  const ws = fs.createWriteStream(target);
-  req.pipe(ws);
-  ws.on('finish', () => sendJson(res, 200, { ok: true, path: `uploads/${project}/${FUNCTIONAL_DESIGN_DIR}/${filename}` }));
-  ws.on('error', () => { try { res.destroy(); } catch {} });
-  req.on('error', () => { try { ws.destroy(); } catch {} });
+  return receiveScanAndStore(req, res, target, `uploads/${project}/${FUNCTIONAL_DESIGN_DIR}/${filename}`);
 }
 
 async function handleClearFd(req, res, url) {
@@ -643,11 +688,7 @@ async function handleUpload(req, res, url) {
   try { fs.mkdirSync(path.dirname(target), { recursive: true }); }
   catch (e) { return sendJson(res, 500, { ok: false, error: 'mkdir failed: ' + e.message }); }
 
-  const ws = fs.createWriteStream(target);
-  req.pipe(ws);
-  ws.on('finish', () => sendJson(res, 200, { ok: true, path: `uploads/${project}/${relParts.join('/')}` }));
-  ws.on('error', () => { try { res.destroy(); } catch {} });
-  req.on('error', () => { try { ws.destroy(); } catch {} });
+  return receiveScanAndStore(req, res, target, `uploads/${project}/${relParts.join('/')}`);
 }
 
 // POST /api/reset
@@ -1108,6 +1149,7 @@ const server = http.createServer(async (req, res) => {
       aiCoreResourceGroup: process.env.AICORE_RESOURCE_GROUP || 'default',
       brain: brainStatus,
       hana: { configured: hanaLogger.isEnabled() },
+      malware: { configured: malware.isEnabled(), failClosed: process.env.MALWARE_SCAN_REQUIRED !== 'false' },
       platform: process.platform,
       cwd: ROOT,
       agentFile: fs.existsSync(path.join(ROOT, '.claude/agents/sap-code-reviewer.md')),
