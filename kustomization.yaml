@@ -22,6 +22,10 @@ resources:
   # k8s/namespace.yaml is NOT listed: s4pc already exists (brain/agent-platform
   # live there) with istio-injection enabled. Creating/labelling it is not ours.
   - k8s/xsuaa.yaml
+  # Required: s4pc has a namespace-wide default-deny-ingress NetworkPolicy, so our
+  # pods need explicit allow-policies (gateway->approuter, approuter->app) or the
+  # gateway 503s with "upstream connect error ... connection timeout".
+  - k8s/networkpolicy.yaml
   # NOTE: k8s/hana.yaml is intentionally NOT listed here. The shared HDI instance
   # + binding are ALREADY provisioned in s4pc and shared across growActive tools —
   # we don't want kustomize to re-manage/modify that live instance. The app binds

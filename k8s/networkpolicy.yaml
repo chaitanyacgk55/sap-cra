@@ -1,0 +1,48 @@
+# The s4pc namespace enforces a namespace-wide `default-deny-ingress` NetworkPolicy
+# (empty podSelector), so EVERY app must add its own allow-policy or its pods are
+# unreachable — requests fail at the gateway with 503 "upstream connect error ...
+# connection timeout". These mirror the platform's per-app pattern (e.g.
+# agent-approuter-ingress, backend-from-frontend).
+#
+# 1) Public traffic: Istio ingress gateway -> approuter:5000
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sap-cra-approuter-ingress
+  namespace: s4pc
+spec:
+  podSelector:
+    matchLabels:
+      app: sap-cra-approuter
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: istio-system
+          podSelector:
+            matchLabels:
+              app: istio-ingressgateway
+      ports:
+        - port: 5000
+          protocol: TCP
+---
+# 2) In-mesh: the approuter forwards authenticated requests to the app backend:5757
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sap-cra-ingress
+  namespace: s4pc
+spec:
+  podSelector:
+    matchLabels:
+      app: sap-cra
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: sap-cra-approuter
+      ports:
+        - port: 5757
+          protocol: TCP
