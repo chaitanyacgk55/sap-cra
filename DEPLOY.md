@@ -262,6 +262,57 @@ After a review, the pod logs `[review][audit] logged` and a row appears in `REVI
 
 ---
 
+## 3d. Malware scanning on upload (optional)
+
+Every uploaded file — source, functional-design, and client-suggestions — is scanned
+by the **SAP BTP Malware Scanning Service** (`malware-scanner` / `clamav`) **before**
+it is written to disk. Infected files are rejected and never stored.
+See [scripts/malware-client.js](scripts/malware-client.js) +
+`receiveScanAndStore()` in [scripts/server.js](scripts/server.js).
+
+- **API:** `POST {url}/scan`, HTTP Basic auth, body = raw file bytes
+  (`application/octet-stream`); response `ScanResult.malwareDetected` (+ `finding`).
+- **Malware found** → HTTP **422**, upload rejected, nothing written.
+- **Scanner unreachable / errors** → **fail-closed** by default (HTTP **503**, upload
+  blocked). Set `MALWARE_SCAN_REQUIRED=false` to **fail-open** (store with a warning).
+- **Not configured** (no creds) → uploads are stored as before (scanning skipped).
+
+**Credentials** come from a **Cloud Foundry service key** on the malware-scanner
+instance (the subaccount's single `clamav` quota was already used by that CF
+instance, so we reuse it rather than create a Kyma instance). Create the key in
+BTP Cockpit → **Cloud Foundry → Space → Instances → malware-scanner → Service Keys**,
+then add to the gitignored `.env` (flows into `sap-cra-secrets` via the kustomize
+secretGenerator — no manifest change):
+
+```bash
+MALWARE_SCAN_URL=https://malware-scanner.cf.<region>.hana.ondemand.com
+MALWARE_USERNAME=<service-key username>
+MALWARE_PASSWORD=<service-key password>
+# optional:
+# MALWARE_SCAN_REQUIRED=false   # fail-open instead of fail-closed
+# MALWARE_TIMEOUT_MS=60000      # scan request timeout
+# UPLOAD_MAX_BYTES=104857600    # 100 MB hard cap on upload size
+```
+
+Apply + roll out so the pod picks up the new secret keys:
+
+```powershell
+kubectl apply -k .                         # regenerates sap-cra-secrets from .env
+kubectl -n s4pc rollout restart deploy/sap-cra
+```
+
+Verify:
+
+```powershell
+kubectl -n s4pc exec deploy/sap-cra -c server -- node -e "fetch('http://localhost:5757/api/health').then(r=>r.json()).then(j=>console.log(JSON.stringify(j.malware)))"
+# expect: {"configured":true,"failClosed":true}
+```
+
+Test with the harmless **EICAR** string (every scanner flags it) — a `PUT` to the
+upload API should return **422** and leave nothing on disk, while a clean file returns 200.
+
+---
+
 ## 4. Assign the Role Collection
 
 The `Z_code_reviewer` role collection is created with the XSUAA instance
