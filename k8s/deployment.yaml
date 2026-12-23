@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: sap-cra
-  namespace: sap-cra
+  namespace: s4pc
   labels: { app: sap-cra }
 spec:
   # Single replica because the PVC is ReadWriteOnce (one node can mount it).

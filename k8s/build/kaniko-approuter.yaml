@@ -2,17 +2,17 @@
 # but the build context is the approuter/ subfolder of the repo.
 #
 #   kubectl apply -f k8s/build/kaniko-approuter.yaml
-#   kubectl -n sap-cra wait --for=condition=complete job/kaniko-build-approuter --timeout=15m
-#   kubectl -n sap-cra logs job/kaniko-build-approuter -f
+#   kubectl -n s4pc wait --for=condition=complete job/kaniko-build-approuter --timeout=15m
+#   kubectl -n s4pc logs job/kaniko-build-approuter -f
 #
 # Re-run after a code push:
-#   kubectl -n sap-cra delete job kaniko-build-approuter --ignore-not-found
+#   kubectl -n s4pc delete job kaniko-build-approuter --ignore-not-found
 #   kubectl apply -f k8s/build/kaniko-approuter.yaml
 apiVersion: batch/v1
 kind: Job
 metadata:
   name: kaniko-build-approuter
-  namespace: sap-cra
+  namespace: s4pc
 spec:
   backoffLimit: 1
   ttlSecondsAfterFinished: 3600

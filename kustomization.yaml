@@ -13,16 +13,19 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 # Land every generated object (ConfigMap, Secret) in the app namespace.
-namespace: sap-cra
+# s4pc is the central commons namespace (shared with the governance brain,
+# agent-platform, and the growActive HDI container) — we do NOT own/create it,
+# so k8s/namespace.yaml is intentionally omitted (see note below).
+namespace: s4pc
 
 resources:
-  - k8s/namespace.yaml
+  # k8s/namespace.yaml is NOT listed: s4pc already exists (brain/agent-platform
+  # live there) with istio-injection enabled. Creating/labelling it is not ours.
   - k8s/xsuaa.yaml
   # NOTE: k8s/hana.yaml is intentionally NOT listed here. The shared HDI instance
-  # + binding live in the central `s4pc` namespace, but this kustomization pins
-  # `namespace: sap-cra` onto every resource it manages — which would wrongly force
-  # the HDI objects into sap-cra. Apply it separately: `kubectl apply -f k8s/hana.yaml`,
-  # then copy the generated binding Secret into sap-cra (see DEPLOY.md).
+  # + binding are ALREADY provisioned in s4pc and shared across growActive tools —
+  # we don't want kustomize to re-manage/modify that live instance. The app binds
+  # to its Secret (growactive-tools-hdi-binding) directly, since both are in s4pc.
   - k8s/pvc.yaml
   - k8s/deployment.yaml
   - k8s/service.yaml

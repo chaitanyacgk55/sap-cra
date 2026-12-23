@@ -1,15 +1,14 @@
 # One-off Job that deploys the HDI container content (REVIEW_AUDIT table) into the
-# bound HDI container. The HDI instance + binding live in the central `s4pc`
-# namespace, but this Job runs in `sap-cra` and reads the `growactive-tools-hdi-binding`
-# Secret that was COPIED from s4pc into sap-cra (see k8s/hana.yaml / DEPLOY.md).
-# Running here keeps it next to the Kyma registry pull secret (dockerregistry-config).
-# Run it AFTER the replicated binding Secret exists in sap-cra and the deployer image
-# is built (kaniko-db). Re-run whenever db/ changes — a Job is immutable, so delete + re-apply:
+# bound HDI container. The HDI instance + binding live in `s4pc`, and this Job runs
+# in `s4pc` too, reading the `growactive-tools-hdi-binding` Secret DIRECTLY (no copy)
+# and the Kyma registry pull secret (dockerregistry-config, already in s4pc).
+# Run it AFTER the deployer image is built (kaniko-db). Re-run whenever db/ changes —
+# a Job is immutable, so delete + re-apply:
 #
-#   kubectl -n sap-cra delete job sap-cra-hdi-deploy --ignore-not-found
+#   kubectl -n s4pc delete job sap-cra-hdi-deploy --ignore-not-found
 #   kubectl apply -f k8s/hdi-deploy-job.yaml
-#   kubectl -n sap-cra wait --for=condition=complete job/sap-cra-hdi-deploy --timeout=10m
-#   kubectl -n sap-cra logs job/sap-cra-hdi-deploy -f
+#   kubectl -n s4pc wait --for=condition=complete job/sap-cra-hdi-deploy --timeout=10m
+#   kubectl -n s4pc logs job/sap-cra-hdi-deploy -f
 #
 # @sap/hdi-deploy finds the bound HDI service in VCAP_SERVICES and uses the
 # container's design-time user (hdi_user/hdi_password from the binding) to deploy.
@@ -17,7 +16,7 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   name: sap-cra-hdi-deploy
-  namespace: sap-cra
+  namespace: s4pc
 spec:
   backoffLimit: 2
   ttlSecondsAfterFinished: 3600

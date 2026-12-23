@@ -2,7 +2,7 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: sap-cra-data
-  namespace: sap-cra
+  namespace: s4pc
 spec:
   accessModes: [ReadWriteOnce]
   resources:

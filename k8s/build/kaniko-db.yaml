@@ -3,17 +3,17 @@
 # internal Docker Registry. The resulting image is run once by k8s/hdi-deploy-job.yaml.
 #
 #   kubectl apply -f k8s/build/kaniko-db.yaml
-#   kubectl -n sap-cra wait --for=condition=complete job/kaniko-build-db --timeout=15m
-#   kubectl -n sap-cra logs job/kaniko-build-db -f
+#   kubectl -n s4pc wait --for=condition=complete job/kaniko-build-db --timeout=15m
+#   kubectl -n s4pc logs job/kaniko-build-db -f
 #
 # Re-run after changing db/ (a Job is immutable):
-#   kubectl -n sap-cra delete job kaniko-build-db --ignore-not-found
+#   kubectl -n s4pc delete job kaniko-build-db --ignore-not-found
 #   kubectl apply -f k8s/build/kaniko-db.yaml
 apiVersion: batch/v1
 kind: Job
 metadata:
   name: kaniko-build-db
-  namespace: sap-cra
+  namespace: s4pc
 spec:
   backoffLimit: 1
   ttlSecondsAfterFinished: 3600

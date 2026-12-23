@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: sap-cra-approuter
-  namespace: sap-cra
+  namespace: s4pc
   labels: { app: sap-cra-approuter }
 spec:
   replicas: 1
@@ -83,7 +83,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: sap-cra-approuter
-  namespace: sap-cra
+  namespace: s4pc
   labels: { app: sap-cra-approuter }
 spec:
   selector: { app: sap-cra-approuter }

@@ -2,7 +2,7 @@ apiVersion: gateway.kyma-project.io/v2
 kind: APIRule
 metadata:
   name: sap-cra
-  namespace: sap-cra
+  namespace: s4pc
 spec:
   # Public host = leftmost label + Kyma cluster domain.
   # kubectl get configmap shoot-info -n kube-system -o jsonpath='{.data.domain}'

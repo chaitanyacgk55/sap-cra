@@ -5,7 +5,7 @@ apiVersion: services.cloud.sap.com/v1
 kind: ServiceInstance
 metadata:
   name: sap-cra-xsuaa
-  namespace: sap-cra
+  namespace: s4pc
 spec:
   serviceOfferingName: xsuaa
   servicePlanName: application
@@ -38,7 +38,7 @@ apiVersion: services.cloud.sap.com/v1
 kind: ServiceBinding
 metadata:
   name: sap-cra-xsuaa-binding
-  namespace: sap-cra
+  namespace: s4pc
 spec:
   serviceInstanceName: sap-cra-xsuaa
   secretName: sap-cra-xsuaa-binding
