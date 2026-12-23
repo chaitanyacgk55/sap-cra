@@ -84,7 +84,9 @@ async function invokeClaude({ system, userMessage, maxTokens = 16000 }) {
   if (!textBlock) {
     throw new Error('No text block in Claude response: ' + JSON.stringify(data).slice(0, 500));
   }
-  return textBlock.text;
+  // Return the text plus token usage + the model id, so callers can audit-log them.
+  // data.usage = { input_tokens, output_tokens }; data.model = e.g. the Claude model id.
+  return { text: textBlock.text, usage: data.usage || null, model: data.model || null };
 }
 
 // Helper your server.js already needs: collect all files from an upload folder

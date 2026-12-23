@@ -249,11 +249,12 @@ async function runFdAnalysis(fdText, project) {
 
   let responseText;
   try {
-    responseText = await invokeClaude({
+    const _r = await invokeClaude({
       system: 'You are an SAP S/4HANA Public Cloud Solution Architect. Respond with valid JSON only — a single complete object, no markdown, no backticks, no preamble.',
       userMessage: prompt,
       maxTokens: 8000,
     });
+    responseText = _r.text;   // invokeClaude now returns { text, usage, model }
   } catch (err) {
     console.warn(`[fd-analysis] AI Core call failed: ${err.message}`);
     return null;
@@ -808,6 +809,9 @@ async function handleReview(req, res) {
   }
 
   // ─── Call AI Core (unless the cache already answered) ───────────────────
+  // Captured from the main review LLM call for the agent audit log (AGENT_AUDIT_LOG).
+  let reviewUsage = null;
+  let reviewModel = null;
   if (!cacheHit) {
     // Collect source files to inline into the prompt.
     const files = collectSourceFiles(uploadDir);
@@ -884,8 +888,12 @@ async function handleReview(req, res) {
       });
     }
 
+    // invokeClaude returns { text, usage, model } — keep usage/model for the audit log.
+    reviewUsage = (reviewResult && reviewResult.usage) || null;
+    reviewModel = (reviewResult && reviewResult.model) || null;
+
     // Parse the JSON findings out of the response.
-    const responseText = String(reviewResult || '');
+    const responseText = String((reviewResult && reviewResult.text) || '');
     const stripped = responseText.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
     const jsonText = extractJsonObject(stripped);
     if (!jsonText) {
@@ -992,6 +1000,25 @@ async function handleReview(req, res) {
     })
       .then(r => console.log(`[review][audit] ${r.ok ? 'row written' : 'skipped: ' + (r.skipped || r.error)}`))
       .catch(e => console.warn('[review][audit] unexpected:', e.message));
+
+    // Agent run log (AGENT_AUDIT_LOG) — one row per agent execution, carrying a
+    // SMART outcome message, the LLM model used, and tokens consumed. The MESSAGE
+    // states whether the output was correctly generated and summarises the result.
+    // Best-effort / non-blocking, like logReview.
+    const totalFindings = list.length;
+    const agentMsg = cacheHit
+      ? `Served from cache: ${totalFindings} findings (${sev.high || 0}H/${sev.medium || 0}M/${sev.low || 0}L)${blocksTransport ? ', transport-blocking' : ''}.`
+      : `Review completed, output JSON valid: ${totalFindings} findings (${sev.high || 0}H/${sev.medium || 0}M/${sev.low || 0}L)${blocksTransport ? ', transport-blocking' : ''}.`;
+    const agentTokens = reviewUsage ? ((reviewUsage.input_tokens || 0) + (reviewUsage.output_tokens || 0)) : 0;
+    hanaLogger.logAgentAudit({
+      user: extractReviewer(req),
+      agentName: 'sap-code-reviewer',
+      llmModel: cacheHit ? '(cache)' : (reviewModel || process.env.AICORE_DEPLOYMENT_ID || null),
+      tokens: agentTokens,
+      message: agentMsg,
+    })
+      .then(r => console.log(`[review][agent-audit] ${r.ok ? 'row written' : 'skipped: ' + (r.skipped || r.error)}`))
+      .catch(e => console.warn('[review][agent-audit] unexpected:', e.message));
   }
 
   return sendJson(res, 200, {
