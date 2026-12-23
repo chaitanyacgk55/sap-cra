@@ -24,7 +24,7 @@ spec:
           - "$XSAPPNAME.Reviewer"
         attribute-references: []
     role-collections:
-      - name: SAPCodeReviewer_Reviewer
+      - name: Z_code_reviewer
         description: "End-users of SAP Code Reviewer"
         role-template-references:
           - "$XSAPPNAME.Reviewer"

@@ -264,13 +264,13 @@ After a review, the pod logs `[review][audit] logged` and a row appears in `REVI
 
 ## 4. Assign the Role Collection
 
-The `SAPCodeReviewer_Reviewer` role collection is created with the XSUAA instance
+The `Z_code_reviewer` role collection is created with the XSUAA instance
 (from [`xs-security.json`](xs-security.json)). **Every reviewer — including you for
 testing — must have it**, or the Approuter's scope check returns **403 after a
 successful login**.
 
 - BTP Cockpit → **Security → Users** → pick the user → **Role Collections** →
-  **Assign Role Collection** → `SAPCodeReviewer_Reviewer`.
+  **Assign Role Collection** → `Z_code_reviewer`.
 
 After assigning, open the app in a **fresh/incognito window** so a new token
 carries the `Reviewer` scope.
@@ -342,7 +342,7 @@ Steps in Work Zone **Site Manager**:
 | Approuter — **"No UAA service found"** | `@sap/xsenv` ignores `VCAP_SERVICES` inside a pod | Already fixed — binding Secret mounted + `SERVICE_BINDING_ROOT=/bindings` |
 | **503 "no healthy upstream"** | `httpGet` readiness probe hits the auth gate → `NotReady` | Already fixed — Approuter uses `tcpSocket` probes |
 | **ERR_TOO_MANY_REDIRECTS** | `xs-app.json` `welcomeFile:"/"` self-redirect loop | Already fixed — no `welcomeFile`; config via the `approuter-xsapp` ConfigMap |
-| **403 after a successful login** | User lacks `SAPCodeReviewer_Reviewer` | Assign it (§4); re-login in a fresh window |
+| **403 after a successful login** | User lacks `Z_code_reviewer` | Assign it (§4); re-login in a fresh window |
 | Empty Work Zone launchpad | App/Group/Space not all in the user's Role | Add all three to `Everyone`; Page has a section with the group; **publish** |
 | `POST /api/review` → **504** | A review runs minutes; proxy ~15s default | Already fixed — APIRule `timeout: 900` + Approuter destination `"timeout":900000` |
 | Brain call → **401 "Jwt is not in the form of Header.Payload.Signature"** | `s4pc` Istio mesh validates the `Authorization` header as a JWT; an opaque API key fails | Send the key in **`x-api-key`** instead (client default). `Authorization: Bearer` only works via port-forward (bypasses the mesh) |
@@ -419,7 +419,7 @@ kubectl apply -f k8s/apirule.yaml
 | App URL | `https://sap-cra.a0967b4.kyma.ondemand.com` |
 | XSUAA URL | `https://public-cloud-catalyst-qrnm7uet.authentication.eu10.hana.ondemand.com` |
 | Scope | `sap-cra!t805220.Reviewer` |
-| Role collection | `SAPCodeReviewer_Reviewer` |
+| Role collection | `Z_code_reviewer` |
 | Registry (push, in-cluster) | `dockerregistry.docker-registry.svc.cluster.local:5000` |
 | Registry (pull, node port) | `localhost:32137` (cluster-specific) |
 | App image | `localhost:32137/sap-cra:v1` |
